@@ -2404,6 +2404,13 @@ class ModelArguments(BaseModelArguments):
     )
     accelerator: AcceleratorConfig = field(default_factory=AcceleratorConfig)
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
+    fsdp_turbo: Optional[Dict] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Optional FSDPTurbo feature config (for example `quantization_plan`) "
+            "applied via `build_parallelize_model` lifecycle hooks."
+        },
+    )
 
     def __post_init__(self):
         if self.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2" and self.optimizer.type in (

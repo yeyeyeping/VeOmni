@@ -375,6 +375,19 @@ class BaseTrainer(Stateful, ABC):
 
         # Gradient checkpointing debug
         set_checkpoint_debug_enabled(args.model.accelerator.gradient_checkpointing.debug)
+
+        # Activate optional FSDPTurbo model lifecycle hooks when `model.fsdp_turbo` is configured.
+        if args.model.fsdp_turbo:
+            try:
+                from fsdp_turbo.integration.veomni import apply_veomni_turbo_patch
+            except ModuleNotFoundError as exc:
+                if exc.name != "fsdp_turbo":
+                    raise
+                raise ImportError(
+                    "FSDPTurbo is required when `model.fsdp_turbo` is configured. "
+                    "Install `fsdp_turbo` or remove `model.fsdp_turbo` from the config."
+                ) from exc
+            apply_veomni_turbo_patch(args.model)
         return device
 
     def destroy_distributed(self):
@@ -390,6 +403,15 @@ class BaseTrainer(Stateful, ABC):
                 DistributedCheckpointer.wait_for_pending_save()
             finally:
                 adapter.remove_hyper_parallel_patch()
+
+        turbo_integration = sys.modules.get("fsdp_turbo.integration.veomni")
+        if turbo_integration is not None and bool(self.args.model.fsdp_turbo):
+            from ..checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+            try:
+                DistributedCheckpointer.wait_for_pending_save()
+            finally:
+                turbo_integration.remove_veomni_turbo_patch()
 
         if not dist.is_available() or not dist.is_initialized():
             return
