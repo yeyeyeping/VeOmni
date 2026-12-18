@@ -155,9 +155,8 @@ def test_torchao_ascend_projects_gate_up_down_and_preserves_gradients(
     x = torch.randn(2, 3, 32, dtype=torch.bfloat16, requires_grad=True)
     weights = []
 
-    def bind(weight_dtype, input_dtype, grad_dtype, block_size, *, act_dtype=None, scale_calculation_mode=None):
+    def bind(weight_dtype, input_dtype, grad_dtype, block_size, *, act_dtype=None):
         assert (weight_dtype, input_dtype, grad_dtype, block_size) == ("mxfp8", "mxfp8", "mxfp8_e5m2", 32)
-        assert scale_calculation_mode == "rceil"
 
         def project(x, weight, bias):
             weights.append(weight)
@@ -172,7 +171,6 @@ def test_torchao_ascend_projects_gate_up_down_and_preserves_gradients(
         weight_dtype="mxfp8",
         input_dtype="mxfp8",
         grad_dtype="mxfp8_e5m2",
-        scale_calculation_mode="rceil",
         activation=activation,
         swiglu_limit=swiglu_limit,
         clamp_dtype=clamp_dtype,

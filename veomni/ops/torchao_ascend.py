@@ -51,24 +51,10 @@ def linear_projection(
     block_size: int = 32,
     *,
     act_dtype: str | None = None,
-    scale_calculation_mode: str | None = None,
 ):
-    """Bind one dense recipe, including the shared block scale policy for X, W and dY."""
+    """Bind a dense projection using the validated input, weight and gradient formats."""
     weight, inputs, grad = _resolve_precision(weight_dtype, input_dtype, grad_dtype, block_size, act_dtype)
-    if scale_calculation_mode is None:
-        # Match GPU E4M3 while preserving the existing Hybrid and W4A8 defaults.
-        scale_calculation_mode = "rceil" if inputs == weight == grad == "mxfp8" else "floor"
-    elif inputs != "mxfp8" or weight != "mxfp8":
-        raise ValueError("scale_calculation_mode requires MXFP8 input and weight for torchao_ascend.")
-    elif scale_calculation_mode not in ("floor", "rceil"):
-        raise ValueError("torchao_ascend scale_calculation_mode must be 'floor' or 'rceil'.")
-    return partial(
-        _linear,
-        input_dtype=inputs,
-        weight_dtype=weight,
-        grad_dtype=grad,
-        scale_calculation_mode=scale_calculation_mode,
-    )
+    return partial(_linear, input_dtype=inputs, weight_dtype=weight, grad_dtype=grad)
 
 
 def grouped_projection(
@@ -237,10 +223,11 @@ def _mx_quant_linear(
     input_dtype: torch.dtype,
     weight_dtype: torch.dtype,
     grad_dtype: torch.dtype,
-    scale_calculation_mode: str,
 ) -> torch.Tensor:
     """Adapt the patched TorchAO mx_mm calling convention for on-the-fly quantization."""
     mx_mm, kernel_preference, scale_mode = _load_mx_mm()
+    # Match GPU scaling for all-E4M3. Hybrid and W4A8 keep FLOOR.
+    all_e4m3 = input_dtype == weight_dtype == grad_dtype == torch.float8_e4m3fn
     return mx_mm.apply(
         x,
         weight,
@@ -251,7 +238,7 @@ def _mx_quant_linear(
         kernel_preference.AUTO,
         None,
         None,
-        scale_mode.RCEIL if scale_calculation_mode == "rceil" else scale_mode.FLOOR,
+        scale_mode.RCEIL if all_e4m3 else scale_mode.FLOOR,
         False,
         None,
         "jit_quant",
@@ -266,7 +253,6 @@ def _linear(
     input_dtype: str,
     weight_dtype: str,
     grad_dtype: str | None,
-    scale_calculation_mode: str,
 ) -> torch.Tensor:
     """Apply a validated projection with a local [N,K] weight."""
     _check_projection(x, weight, grouped=False, require_mx_alignment=input_dtype != "hifp8")
@@ -287,7 +273,6 @@ def _linear(
         input_dtype=torch.float8_e4m3fn,
         weight_dtype=torch.float4_e2m1fn_x2 if weight_dtype == "mxfp4" else torch.float8_e4m3fn,
         grad_dtype=torch.float8_e5m2 if grad_dtype == "mxfp8_e5m2" else torch.float8_e4m3fn,
-        scale_calculation_mode=scale_calculation_mode,
     )
     return output if bias is None else output + bias
 

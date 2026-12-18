@@ -65,16 +65,15 @@ def test_input_dtype_alias_and_conflicts(projection):
 
 @_cpu
 @pytest.mark.parametrize(
-    ("weight", "grad", "mode", "expected_weight", "expected_grad", "scale"),
+    ("weight", "grad", "expected_weight", "expected_grad", "scale"),
     [
-        ("mxfp8", None, None, torch.float8_e4m3fn, torch.float8_e4m3fn, "RCEIL"),
-        ("mxfp8", "mxfp8", "floor", torch.float8_e4m3fn, torch.float8_e4m3fn, "FLOOR"),
-        ("mxfp8", "mxfp8_e5m2", None, torch.float8_e4m3fn, torch.float8_e5m2, "FLOOR"),
-        ("mxfp8", "mxfp8_e5m2", "rceil", torch.float8_e4m3fn, torch.float8_e5m2, "RCEIL"),
-        ("mxfp4", None, None, torch.float4_e2m1fn_x2, torch.float8_e4m3fn, "FLOOR"),
+        ("mxfp8", None, torch.float8_e4m3fn, torch.float8_e4m3fn, "RCEIL"),
+        ("mxfp8", "mxfp8", torch.float8_e4m3fn, torch.float8_e4m3fn, "RCEIL"),
+        ("mxfp8", "mxfp8_e5m2", torch.float8_e4m3fn, torch.float8_e5m2, "FLOOR"),
+        ("mxfp4", None, torch.float4_e2m1fn_x2, torch.float8_e4m3fn, "FLOOR"),
     ],
 )
-def test_dense_mx_operands(monkeypatch, weight, grad, mode, expected_weight, expected_grad, scale):
+def test_dense_mx_operands(monkeypatch, weight, grad, expected_weight, expected_grad, scale):
     def apply(x, w, xd, wd, gd, block, kernel, dim0, dim1, rounding, hp, owner, mode):
         assert (xd, wd, gd) == (torch.float8_e4m3fn, expected_weight, expected_grad)
         assert (block, kernel, dim0, dim1, rounding, hp, owner, mode) == (
@@ -100,27 +99,8 @@ def test_dense_mx_operands(monkeypatch, weight, grad, mode, expected_weight, exp
     monkeypatch.setattr(torchao_ascend, "_load_mx_mm", load)
     layer = torch.nn.Linear(32, 64, dtype=torch.bfloat16)
     x = torch.randn(2, 32, dtype=torch.bfloat16)
-    actual = linear_ascend.wrapper(
-        layer, x, input_dtype="mxfp8", weight_dtype=weight, grad_dtype=grad, scale_calculation_mode=mode
-    )
+    actual = linear_ascend.wrapper(layer, x, input_dtype="mxfp8", weight_dtype=weight, grad_dtype=grad)
     torch.testing.assert_close(actual, F.linear(x, layer.weight) + layer.bias)
-
-
-@_cpu
-@pytest.mark.parametrize(
-    ("inputs", "weight", "mode"),
-    [
-        ("mxfp8", "mxfp8", "ceil"),
-        ("mxfp8", "mxfp8", ""),
-        ("mxfp8", "mxfp4", "rceil"),
-        ("bf16", "mxfp4", "floor"),
-        ("bf16", "mxfp8", "rceil"),
-        ("hifp8", "hifp8", "floor"),
-    ],
-)
-def test_reject_unavailable_dense_scaling(inputs, weight, mode):
-    with pytest.raises(ValueError, match="scale_calculation_mode"):
-        torchao_ascend.linear_projection(input_dtype=inputs, weight_dtype=weight, scale_calculation_mode=mode)
 
 
 @_cpu
@@ -310,13 +290,13 @@ def test_ascend_projection_and_gradients(ascend_950, weight_dtype, input_dtype, 
         assert relative_error.item() < tolerance
 
 
-@pytest.mark.parametrize(("mode", "expected"), [(None, 225.0), ("floor", 196.0)])
-def test_dense_mxfp8_block_scaling(ascend_950, mode, expected):
+@pytest.mark.parametrize(("grad_dtype", "expected"), [(None, 225.0), ("mxfp8_e5m2", 196.0)], ids=["e4m3", "hybrid"])
+def test_dense_mxfp8_block_scaling(ascend_950, grad_dtype, expected):
     # A block of 1.875 clips to 1.75 with FLOOR. RCEIL preserves it exactly.
     layer = torch.nn.Linear(64, 64, device="npu", dtype=torch.bfloat16, bias=False)
     torch.nn.init.constant_(layer.weight, 1.875)
     x = torch.full_like(layer.weight, 1.875, requires_grad=True)
-    y = linear_ascend.wrapper(layer, x, input_dtype="mxfp8", weight_dtype="mxfp8", scale_calculation_mode=mode)
+    y = linear_ascend.wrapper(layer, x, input_dtype="mxfp8", weight_dtype="mxfp8", grad_dtype=grad_dtype)
     y.backward(torch.full_like(y, 1.875))
     for tensor in (y, x.grad, layer.weight.grad):
         torch.testing.assert_close(tensor, torch.full_like(x, expected), atol=0, rtol=0)

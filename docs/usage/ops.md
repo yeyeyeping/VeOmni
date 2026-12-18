@@ -68,7 +68,7 @@ model:
   ops_implementation:
     linear_implementation:
       name: torchao_ascend
-      kwargs: {input_dtype: mxfp8, weight_dtype: mxfp8, scale_calculation_mode: rceil}
+      kwargs: {input_dtype: mxfp8, weight_dtype: mxfp8}
       overrides:
         - site: 'layers\.0\..*'
           name: eager
@@ -100,7 +100,7 @@ model:
 Set both `input_dtype` and `weight_dtype`. Older configs may use `act_dtype` for `input_dtype`. Conflicting values are rejected, so use the same spelling in site overrides as in the parent selection. Use local BF16 operands after block-level FSDP unsharding, or FP32 operands under BF16 NPU autocast. MX formats use blocks of 32. Omit `block_size` for per-tensor HiFloat8.
 
 - `linear` and the gate, up and down projections of `gated_mlp` share the same dense implementation. HiFloat8 uses target maxima of 15 for inputs and weights and 224 for dY. The NPU runtime must support `dst_type_max` in `npu_dynamic_quant`. Gated MLP accepts `clamp_dtype: input` (default) or `fp32`.
-- For dense MXFP8 inputs and weights, `scale_calculation_mode` selects how to compute the block scales for X, W and dY. E4M3 defaults to `rceil` to match the GPU recipe. Hybrid defaults to `floor`. Both support either value. Use `floor` when resuming an older FLOOR run. Omit this option for other formats and routed experts.
+- Dense Linear and Gated MLP derive block scaling from the operand formats. All-E4M3 uses RCEIL for X, W and dY to match the GPU recipe. Hybrid and W4A8 use FLOOR. There is no separate scaling option.
 - RCEIL requires the `jit_quant` fix in [torchao-ascend PR #356](https://gitcode.com/Ascend/torchao-ascend/pull/356) or an equivalent build. Older builds can silently use FLOOR. On an Ascend 950, run `pytest tests/ops/test_torchao_ascend_projections.py -k dense_mxfp8_block_scaling` to check the output and both gradients.
 - Dense weight-only QAT keeps BF16 activations and uses a straight-through weight gradient. W4A16 rounds the weight to MXFP4 with FLOOR, including during evaluation and reentrant checkpointing. The master parameter stays in the original `nn.Linear`.
 - Routed experts use separate grouped kernels with cumulative expert ends. The dense scaling and checkpoint changes do not apply to grouped kernels. W4A16 grouped QAT still requires gradients enabled.

@@ -32,7 +32,6 @@ def wrapper(
     weight_dtype: str | None = None,
     grad_dtype: str | None = None,
     block_size: int = 32,
-    scale_calculation_mode: str | None = None,
     act_dtype: str | None = None,
     activation: str = "silu",
     clamp_dtype: ClampDtype = "input",
@@ -44,7 +43,6 @@ def wrapper(
         weight_dtype=weight_dtype,
         grad_dtype=grad_dtype,
         block_size=block_size,
-        scale_calculation_mode=scale_calculation_mode,
         act_dtype=act_dtype,
     )
     gate = project(x, gate_w, optional_bias(gate_b))
