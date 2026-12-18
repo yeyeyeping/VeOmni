@@ -161,8 +161,42 @@ def _mx_grouped_config(quant_format: str):
 
 
 @lru_cache(None)
-def _w4_grouped_config():
-    return _load_backend().w4a16.W4A16GMMConfig(weight_layout="in_first")
+def _check_grouped_scale_alg() -> None:
+    """Reject older TorchNPU schemas before launching an E4M3 training forward."""
+    op = getattr(torch.ops.npu, "npu_grouped_dynamic_mx_quant", None)
+    if op is None or not any(arg.name == "scale_alg" for arg in op.default._schema.arguments):
+        raise RuntimeError(
+            "torchao_ascend MXFP8 E4M3 grouped weight gradients require npu_grouped_dynamic_mx_quant "
+            "with scale_alg. Use a compatible torch-npu (e.g. 2.11) and CANN with aclnnGroupedDynamicMxQuantV2."
+        )
+
+
+def _load_mx_grouped_mm():
+    """Load TorchAO's functional grouped MM after installing the NPU dispatchers."""
+    _load_backend()
+    from torchao.prototype.moe_training import _to_mxfp8_then_scaled_grouped_mm
+    from torchao.prototype.mx_formats.config import ScaleCalculationMode
+    from torchao.quantization.quantize_.common import KernelPreference
+
+    return _to_mxfp8_then_scaled_grouped_mm, KernelPreference, ScaleCalculationMode
+
+
+def _mxfp8_grouped_mm(x: torch.Tensor, weight: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
+    """Use the Ascend patch of TorchAO's grouped MM for all-E4M3 only."""
+    grouped_mm, kernel_preference, scale_mode = _load_mx_grouped_mm()
+    if torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad):
+        # The patched backward computes dW even when only dX was requested.
+        _check_grouped_scale_alg()
+    return grouped_mm(
+        x,
+        weight,
+        offs=ends,
+        out_dtype=torch.bfloat16,
+        kernel_preference=kernel_preference.NPU,
+        wgrad_with_hp=False,
+        scale_calculation_mode=scale_mode.RCEIL,
+        pad_token_groups_for_grouped_mm=False,
+    )
 
 
 def _w8_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -188,27 +222,22 @@ def _mxfp4_roundtrip(weight: torch.Tensor) -> torch.Tensor:
     return quantized.dequantize(weight.dtype)[..., : weight.shape[-1]]
 
 
-def _weight_only_linear(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, weight_dtype: str
-) -> torch.Tensor:
-    """Keep activations in BF16 and pass the weight gradient through unrounded."""
+def _fake_quant_weight(weight: torch.Tensor, weight_dtype: str) -> torch.Tensor:
+    """Round [..., N, K] weights along K with a straight-through gradient."""
     if weight_dtype == "mxfp8":
-        weight_fq = _w8_weight(weight)
-    else:
-        with torch.no_grad():
-            rounded = _mxfp4_roundtrip(weight)
-        # Straight-through estimator, also valid during checkpoint recomputation.
-        weight_fq = rounded
-        if torch.is_grad_enabled() and weight.requires_grad:
-            weight_fq = rounded + (weight - weight.detach())
-    return F.linear(x, weight_fq, bias)
+        return _w8_weight(weight)
+    with torch.no_grad():
+        rounded = _mxfp4_roundtrip(weight.reshape(-1, weight.shape[-1])).reshape_as(weight)
+    if torch.is_grad_enabled() and weight.requires_grad:
+        return rounded + (weight - weight.detach())
+    return rounded
 
 
 @lru_cache(None)
-def _hifloat8_config():
-    return _load_backend().hifloat8.HiFloat8LinearConfig(
-        input_dst_type_max=15.0, weight_dst_type_max=15.0, grad_dst_type_max=224.0
-    )
+def _hifloat8_config(*, grouped: bool = False):
+    hif8 = _load_backend().hifloat8
+    config = hif8.HiFloat8GMMConfig if grouped else hif8.HiFloat8LinearConfig
+    return config(input_dst_type_max=15.0, weight_dst_type_max=15.0, grad_dst_type_max=224.0)
 
 
 def _hifloat8_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
@@ -266,7 +295,7 @@ def _linear(
     if input_dtype == "hifp8":
         return _hifloat8_linear(x, weight, bias)
     if input_dtype == "bf16":
-        return _weight_only_linear(x, weight, bias, weight_dtype)
+        return F.linear(x, _fake_quant_weight(weight, weight_dtype), bias)
     output = _mx_quant_linear(
         x,
         weight,
@@ -298,24 +327,21 @@ def _group_gemm(
     x, weight = _bf16(x, x.device), _bf16(weight, x.device)
     if x.shape[0] == 0:
         return x.new_empty((0, weight.shape[-1])) + x.sum() + weight[:0].sum()
-    torchao_ascend = _load_backend()
+    if precision == "E4M3":
+        return _mxfp8_grouped_mm(x, weight, group_list)
 
+    torchao_ascend = _load_backend()
     if isinstance(precision, _WeightOnly):
+        # The projection passes a transposed view of [E, N, K]. Restore the
+        # original storage before quantizing, without copying an [E, K, N] weight.
         counts = torch.diff(group_list, prepend=group_list.new_zeros(1))
-        if precision is _WeightOnly.MXFP4:
-            return torchao_ascend.w4a16.mx_quant_group_gemm(
-                x,
-                weight,
-                tokens_per_expert=counts,
-                config=_w4_grouped_config(),
-                grad_enabled=torch.is_grad_enabled(),
-                weight_layout="in_first",
-            )
-        quantized_weight = _w8_weight(weight.transpose(1, 2).contiguous())
-        return torchao_ascend.mxfp8_qat.w8a16_grouped_matmul(x, quantized_weight, counts)
+        quantized_weight = _fake_quant_weight(weight.transpose(1, 2).contiguous(), precision.value)
+        # w8a16_grouped_matmul is the backend's exported alias for BF16 grouped
+        # matmul. Both recipes already performed the weight-only cast above.
+        return torchao_ascend.mxfp8_qat.w8a16_grouped_matmul(x, quantized_weight.contiguous(), counts)
 
     if precision == "HIF8":
-        return torchao_ascend.hifloat8.hifloat8_gmm(x, weight.contiguous(), group_list)
+        return torchao_ascend.hifloat8.hifloat8_gmm(x, weight, group_list, config=_hifloat8_config(grouped=True))
 
     return torchao_ascend.mxfp8.mx_quant_group_gemm(
         x,

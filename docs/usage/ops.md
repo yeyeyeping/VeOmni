@@ -72,8 +72,6 @@ model:
       overrides:
         - site: 'layers\.0\..*'
           name: eager
-        - site: 'layers\.\d+\.o_a_proj'  # DeepSeek-V4 grouped linear site
-          name: eager
     gated_mlp_implementation:
       name: torchao_ascend
       kwargs: {input_dtype: mxfp8, weight_dtype: mxfp8}
@@ -101,10 +99,12 @@ Set both `input_dtype` and `weight_dtype`. Older configs may use `act_dtype` for
 
 - `linear` and the gate, up and down projections of `gated_mlp` share the same dense implementation. HiFloat8 uses target maxima of 15 for inputs and weights and 224 for dY. The NPU runtime must support `dst_type_max` in `npu_dynamic_quant`.
 - Both `standard` and `geglu` use the same `gated_mlp_implementation` configuration. The model selects the variant. Only `standard` accepts `swiglu_limit` and `clamp_dtype` at call time. It clamps in the projection dtype by default or in FP32 when the model passes `clamp_dtype="fp32"`. The `geglu` variant used by Gemma3 requires tanh-approximate GELU. Both variants reject wrapped projections.
-- Dense Linear and Gated MLP derive block scaling from the operand formats. All-E4M3 uses RCEIL for X, W and dY to match the GPU recipe. Hybrid and W4A8 use FLOOR. There is no separate scaling option.
-- RCEIL requires the `jit_quant` fix in [torchao-ascend PR #356](https://gitcode.com/Ascend/torchao-ascend/pull/356) or an equivalent build. Older builds can silently use FLOOR. On an Ascend 950, run `pytest tests/ops/test_torchao_ascend_projections.py -k dense_mxfp8_block_scaling` to check the output and both gradients.
-- Dense weight-only QAT keeps BF16 activations and uses a straight-through weight gradient. W4A16 rounds the weight to MXFP4 with FLOOR, including during evaluation and reentrant checkpointing. The master parameter stays in the original `nn.Linear`.
-- Routed experts use separate grouped kernels with cumulative expert ends. The dense scaling and checkpoint changes do not apply to grouped kernels. W4A16 grouped QAT still requires gradients enabled.
+- `linear_implementation` covers both ordinary projections and grouped attention projections such as DeepSeek-V4 `o_a_proj`. Each head group gets the same number of rows. To keep this projection in BF16, add an `eager` override for `'layers\.\d+\.o_a_proj'`.
+- Routed experts and grouped linear use the same grouped GEMM with cumulative row counts. Empty groups keep their position. HiFloat8 uses 15/15/224 with one scale per tensor across all groups.
+- All-E4M3 uses RCEIL for X, W and dY. Hybrid and W4A8 retain their FLOOR kernels. Scaling is internal to each recipe.
+- Dense RCEIL requires the `jit_quant` fix in [torchao-ascend PR #356](https://gitcode.com/Ascend/torchao-ascend/pull/356) or an equivalent build. Older builds can silently use FLOOR.
+- Grouped E4M3 uses TorchAO's NPU-patched grouped MM with FP8 weight gradients. Training needs `npu_grouped_dynamic_mx_quant` with `scale_alg` and CANN with `aclnnGroupedDynamicMxQuantV2`. The repository's default `torch-npu==2.10.0` lacks this argument. Use a compatible stack such as PyTorch 2.11, TorchNPU 2.11, TorchAO 0.18 and the matching torchao-ascend build. On Ascend 950, run `pytest tests/ops/test_torchao_ascend_projections.py -k mxfp8_block_scaling` to check both dense and grouped outputs and gradients.
+- Dense and grouped weight-only QAT keep BF16 activations and use a straight-through weight gradient. W4A16 rounds weights along the input dimension to MXFP4 with FLOOR, including during evaluation and reentrant checkpointing. The original module owns the master parameter.
 
 ## Attention Adapter Contract
 

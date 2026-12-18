@@ -125,6 +125,9 @@ def test_torchao_ascend_selection_requires_npu_and_forwards_recipe(monkeypatch, 
     handle = VeomniOp(*_FIELD_OP_VARIANTS[field], getattr(config, field))
     assert handle.impl == "torchao_ascend" and handle.kwargs == recipe
     assert handle.entry.requires == ("torchao_ascend", "torchao")
+    if field == "linear_implementation":
+        grouped = VeomniOp("linear", "grouped", config.linear_implementation, site="layers.1.o_a_proj")
+        assert grouped.impl == "torchao_ascend" and grouped.kwargs == recipe
     if field == "gated_mlp_implementation":
         geglu = VeomniOp("gated_mlp", "geglu", config.gated_mlp_implementation)
         assert geglu.impl == "torchao_ascend" and geglu.kwargs == recipe
@@ -135,6 +138,9 @@ def test_npu_defaults_work_without_torchao_ascend_packages(monkeypatch, missing)
     _set_host(monkeypatch, "npu")
     monkeypatch.setattr(registry_mod, "is_package_available", lambda package: package != missing)
     assert VeomniOp("gated_mlp", "geglu").impl == "eager"
+    assert VeomniOp("linear", "grouped").impl == "eager"
+    with pytest.raises(RuntimeError, match=rf"requires unavailable package\(s\): '{missing}'"):
+        VeomniOp("linear", "grouped", "torchao_ascend")
     with pytest.raises(RuntimeError, match=rf"requires unavailable package\(s\): '{missing}'"):
         VeomniOp("gated_mlp", "geglu", "torchao_ascend")
     for op, default in (("linear", "eager"), ("gated_mlp", "eager"), ("moe_experts", "fused_npu")):

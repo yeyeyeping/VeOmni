@@ -46,6 +46,7 @@ from ...registry import register_op
 from .grouped import deepgemm as grouped_deepgemm
 from .grouped import eager as grouped_eager
 from .grouped import qat as grouped_qat
+from .grouped import torchao_ascend as grouped_torchao_ascend
 from .standard import deepgemm as standard_deepgemm
 from .standard import eager as standard_eager
 from .standard import qat as standard_qat
@@ -133,6 +134,16 @@ register_op(
     "torchao_ascend",
     description="Ascend 950 MX training and weight-only QAT dense projection via torchao-ascend",
     wrapper=standard_torchao_ascend.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("torchao_ascend", "torchao"),
+)
+
+register_op(
+    "linear",
+    "grouped",
+    "torchao_ascend",
+    description="Ascend 950 block-diagonal grouped projection via torchao-ascend",
+    wrapper=grouped_torchao_ascend.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("torchao_ascend", "torchao"),
 )

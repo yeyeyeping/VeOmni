@@ -1847,7 +1847,7 @@ class OpsImplementationConfig:
             "SM90+ or ROCm gfx942/gfx950) | "
             "'torchao' (FP8 or MXFP8 GEMMs, or FP4 fake quantization, 'standard' variant only, needs the "
             "'torchao' package, dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4') | 'deepgemm' (native FP8 GEMM "
-            "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'torchao_ascend' (Ascend 950 standard projections, "
+            "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'torchao_ascend' (Ascend 950 standard and grouped projections, "
             "requires input_dtype and weight_dtype) | 'eager' (calls the projection module). "
             "Unset: 'eager'. Selected independently of gated_mlp_implementation: a model that owns its "
             "own projections reads this field, a model that runs the fused gated-MLP row reads that one."

@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.ops import torchao_ascend as projections
 from veomni.ops.kernels.moe_experts.standard import npu, torchao_ascend
 
 
@@ -119,14 +120,17 @@ def test_topk_routing_outputs_and_gradients(monkeypatch, merged, limit):
 
 @pytest.mark.parametrize("shape", [(0, 32), (3, 32), (2, 3, 32)])
 def test_ep_passes_cumulative_local_counts_to_both_projections(monkeypatch, shape):
-    x = torch.randn(*shape, requires_grad=True)
+    x = torch.randn(*shape, dtype=torch.bfloat16, requires_grad=True)
     rows = x.reshape(-1, shape[-1]).shape[0]
-    fc1 = torch.randn(2, 64, 32, requires_grad=True)
-    fc2 = torch.randn(2, 32, 32, requires_grad=True)
+    fc1 = torch.randn(2, 128, 32, dtype=x.dtype, requires_grad=True)
+    fc2 = torch.randn(2, 32, 64, dtype=x.dtype, requires_grad=True)
     ends = torch.tensor([0, rows])
     seen = []
 
     def grouped(x, w, group_list):
+        original = (fc1, fc2)[len(seen)]
+        assert w.data_ptr() == original.data_ptr()
+        torch.testing.assert_close(w, original.transpose(1, 2))
         seen.append(group_list)
         return _grouped_mm(x, w, group_list)
 
@@ -137,7 +141,8 @@ def test_ep_passes_cumulative_local_counts_to_both_projections(monkeypatch, shap
 
     monkeypatch.setattr(torchao_ascend, "expert_parallel_size", lambda: 2)
     monkeypatch.setattr(torchao_ascend, "dispatch_to_ep_class", dispatch)
-    monkeypatch.setattr(torchao_ascend, "grouped_projection", lambda *args, **kwargs: grouped)
+    monkeypatch.setattr(projections, "_check_device", lambda device: None)
+    monkeypatch.setattr(projections, "_mxfp8_grouped_mm", grouped)
     monkeypatch.setattr(torchao_ascend, "_swiglu", lambda x, limit: F.silu(x.chunk(2, -1)[0]) * x.chunk(2, -1)[1])
     unused = x.new_empty(0)
     y = torchao_ascend.wrapper(
@@ -152,7 +157,7 @@ def test_ep_passes_cumulative_local_counts_to_both_projections(monkeypatch, shap
         weight_dtype="mxfp8",
         input_dtype="mxfp8",
     )
-    assert len(seen) == 2 and all(value is ends for value in seen)
+    assert len(seen) == (2 if rows else 0) and all(value is ends for value in seen)
     assert y.shape == x.shape
     y.sum().backward()
     for param in (fc1, fc2):

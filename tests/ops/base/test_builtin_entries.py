@@ -242,6 +242,7 @@ _BUILTIN_ENTRIES = (
     ("linear", "grouped", "eager", "any", _ANY, ()),
     ("linear", "grouped", "qat", "cuda", _GPU_NVIDIA_SM90_ROCM_GFX942_GFX950, ()),
     ("linear", "grouped", "deepgemm", "cuda", _GPU_NVIDIA_SM90_OR_SM100, ("deep_gemm", "triton")),
+    ("linear", "grouped", "torchao_ascend", "npu", _NPU, ("torchao_ascend", "torchao")),
     ("rms_norm", "standard", "eager", "any", _ANY, ()),
     ("rms_norm", "standard", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
     ("rms_norm", "standard", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),

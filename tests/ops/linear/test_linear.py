@@ -44,7 +44,7 @@ def test_linear_registry_entries():
     row = next(entry for entry in OP_REGISTRY.list_entries("linear", "standard") if entry.impl == "torchao_ascend")
     assert row.requirement.device == "npu"
     assert row.requires == ("torchao_ascend", "torchao")
-    assert OP_REGISTRY.list_registered("linear", "grouped") == ["eager", "qat", "deepgemm"]
+    assert OP_REGISTRY.list_registered("linear", "grouped") == ["eager", "qat", "deepgemm", "torchao_ascend"]
     assert OP_REGISTRY.default_impl("linear", "standard", device="cpu") == "eager"
     assert OP_REGISTRY.default_impl("linear", "grouped", device="cpu") == "eager"
 
@@ -192,6 +192,48 @@ class _GroupedProjection(torch.nn.Linear):
         w = self.weight.view(self.n_groups, -1, x.shape[-1]).transpose(1, 2)
         grouped = x.reshape(-1, self.n_groups, x.shape[-1]).transpose(0, 1)
         return torch.bmm(grouped, w).transpose(0, 1).reshape(*input_shape, self.n_groups, -1)
+
+
+@pytest.mark.parametrize("shape", [(3, 32), (0, 3, 32), (2, 5, 3, 32)])
+@pytest.mark.parametrize("bias", [False, True])
+def test_ascend_grouped_linear_preserves_groups_and_gradients(monkeypatch, shape, bias):
+    from veomni.ops import torchao_ascend
+    from veomni.ops.kernels.linear.grouped import torchao_ascend as grouped
+
+    layer = _GroupedProjection(32, 3 * 64, 3).bfloat16()
+    if bias:
+        layer.bias = torch.nn.Parameter(torch.randn(3 * 64, dtype=torch.bfloat16))
+    x = torch.randn(*shape[:-2], 32, 3, dtype=torch.bfloat16).transpose(-2, -1).requires_grad_()
+
+    def mm(tokens, weights, ends):
+        rows = x.numel() // (3 * 32)
+        torch.testing.assert_close(ends, torch.tensor([rows, 2 * rows, 3 * rows]))
+        assert tokens.is_contiguous() and weights.shape == (3, 32, 64)
+        return torch.bmm(tokens.reshape(3, rows, 32), weights).reshape(-1, 64)
+
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    monkeypatch.setattr(torchao_ascend, "_mxfp8_grouped_mm", mm)
+    y = grouped.wrapper(layer, x, input_dtype="mxfp8", weight_dtype="mxfp8")
+    assert layer.calls == 0
+    ref = torch.stack([F.linear(x[..., i, :], w) for i, w in enumerate(layer.weight.chunk(3))], dim=-2)
+    if bias:
+        ref = ref + layer.bias.reshape(3, 64)
+    torch.testing.assert_close(y, ref)
+    args, dy = (x, *layer.parameters()), torch.randn_like(y)
+    torch.testing.assert_close(torch.autograd.grad(y, args, dy), torch.autograd.grad(ref, args, dy))
+
+
+def test_ascend_grouped_linear_checks_layout_before_dispatch():
+    from veomni.ops.kernels.linear.grouped import torchao_ascend as grouped
+
+    kwargs = {"weight_dtype": "mxfp8", "input_dtype": "mxfp8"}
+    x = torch.empty(2, 3, 32)
+    with pytest.raises(ValueError, match="n_groups"):
+        grouped.wrapper(_GroupedProjection(32, 64, 3), x, **kwargs)
+    with pytest.raises(ValueError, match="Expected input shape"):
+        grouped.wrapper(_GroupedProjection(32, 64, 2), x, **kwargs)
+    with pytest.raises(ValueError, match="wrapped"):
+        grouped.wrapper(torch.nn.Sequential(torch.nn.Linear(32, 64)), x, **kwargs)
 
 
 def test_the_grouped_row_calls_the_projection_module():

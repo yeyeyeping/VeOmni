@@ -183,10 +183,121 @@ def test_cpu_is_rejected_even_for_empty_input():
 
 
 @_cpu
+@pytest.mark.parametrize("grad_dtype", [None, "mxfp8"])
+@pytest.mark.parametrize("training", [False, True])
+def test_grouped_e4m3_uses_rceil_and_keeps_offsets(monkeypatch, grad_dtype, training):
+    x = torch.randn(5, 32, dtype=torch.bfloat16, requires_grad=True)
+    base = torch.randn(3, 64, 32, dtype=x.dtype, requires_grad=True)
+    weight = base.transpose(1, 2)
+    ends = torch.tensor([2, 2, 5])
+
+    def mm(
+        tokens,
+        w,
+        *,
+        offs,
+        out_dtype,
+        kernel_preference,
+        wgrad_with_hp,
+        scale_calculation_mode,
+        pad_token_groups_for_grouped_mm,
+    ):
+        assert tokens is x and w is weight and offs is ends
+        assert out_dtype == torch.bfloat16 and kernel_preference == "npu"
+        assert scale_calculation_mode == "rceil" and not wgrad_with_hp and not pad_token_groups_for_grouped_mm
+        return torch.cat((tokens[:2] @ w[0], tokens[2:] @ w[2]))
+
+    def load():
+        return mm, SimpleNamespace(NPU="npu"), SimpleNamespace(RCEIL="rceil")
+
+    checks = []
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    monkeypatch.setattr(torchao_ascend, "_load_mx_grouped_mm", load)
+    monkeypatch.setattr(torchao_ascend, "_check_grouped_scale_alg", lambda: checks.append(True))
+    with torch.set_grad_enabled(training):
+        result = torchao_ascend.grouped_projection("mxfp8", "mxfp8", grad_dtype)(x, weight, ends)
+    assert result.requires_grad == training and len(checks) == int(training)
+    if training:
+        result.sum().backward()
+        torch.testing.assert_close(base.grad[1], torch.zeros_like(base[1]))
+
+
+@_cpu
+def test_grouped_e4m3_rejects_missing_scale_alg_before_forward(monkeypatch):
+    schema = SimpleNamespace(arguments=[SimpleNamespace(name="blocksize")])
+    op = SimpleNamespace(default=SimpleNamespace(_schema=schema))
+    monkeypatch.setattr(torch.ops, "npu", SimpleNamespace(npu_grouped_dynamic_mx_quant=op))
+    check = torchao_ascend._check_grouped_scale_alg.__wrapped__
+    with pytest.raises(RuntimeError, match="scale_alg"):
+        check()
+    schema.arguments.append(SimpleNamespace(name="scale_alg"))
+    check()
+
+
+@_cpu
+def test_grouped_hifloat8_ranges(monkeypatch):
+    x = torch.randn(3, 32, dtype=torch.bfloat16)
+    w = torch.randn(2, 64, 32, dtype=x.dtype).transpose(1, 2)
+    ends = torch.tensor([0, 3])
+
+    def mm(tokens, weight, offsets, *, config):
+        assert tokens is x and weight is w and offsets is ends
+        assert (config.input_dst_type_max, config.weight_dst_type_max, config.grad_dst_type_max) == (15.0, 15.0, 224.0)
+        return tokens @ weight[1]
+
+    hif8 = SimpleNamespace(HiFloat8GMMConfig=SimpleNamespace, hifloat8_gmm=mm)
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    monkeypatch.setattr(torchao_ascend, "_load_backend", lambda: SimpleNamespace(hifloat8=hif8))
+    monkeypatch.setattr(torchao_ascend, "_hifloat8_config", torchao_ascend._hifloat8_config.__wrapped__)
+    result = torchao_ascend.grouped_projection("hifp8", "hifp8")(x, w, ends)
+    torch.testing.assert_close(result, x @ w[1])
+
+
+@_cpu
+@pytest.mark.parametrize("reentrant", [None, False, True])
+def test_grouped_w4a16_quantizes_k_and_keeps_ste(monkeypatch, reentrant):
+    x = torch.randn(5, 96, dtype=torch.bfloat16, requires_grad=True)
+    base = torch.randn(3, 64, 96, dtype=x.dtype, requires_grad=True)
+    ends = torch.tensor([2, 2, 5])
+
+    def cast(rows):
+        assert rows.shape == (3 * 64, 96) and not torch.is_grad_enabled()
+        torch.testing.assert_close(rows, base.flatten(0, 1))
+        return (rows * 8).round() / 8
+
+    def mm(tokens, weights, counts):
+        torch.testing.assert_close(counts, torch.tensor([2, 0, 3]))
+        return torch.cat((F.linear(tokens[:2], weights[0]), F.linear(tokens[2:], weights[2])))
+
+    qat = SimpleNamespace(w8a16_grouped_matmul=mm)
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    monkeypatch.setattr(torchao_ascend, "_load_backend", lambda: SimpleNamespace(mxfp8_qat=qat))
+    monkeypatch.setattr(torchao_ascend, "_mxfp4_roundtrip", cast)
+    project = torchao_ascend.grouped_projection("mxfp4", "bf16")
+
+    def run(tokens, w):
+        return project(tokens, w.transpose(1, 2), ends)
+
+    with torch.no_grad():
+        rounded = (base * 8).round() / 8
+        ref = torch.cat((x[:2] @ rounded[0].T, x[2:] @ rounded[2].T))
+        torch.testing.assert_close(run(x, base), ref)
+    y = run(x, base) if reentrant is None else checkpoint(run, x, base, use_reentrant=reentrant)
+    torch.testing.assert_close(y, ref)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    torch.testing.assert_close(x.grad, torch.cat((dy[:2] @ rounded[0], dy[2:] @ rounded[2])))
+    torch.testing.assert_close(base.grad[0], dy[:2].T @ x[:2])
+    torch.testing.assert_close(base.grad[1], torch.zeros_like(base[1]))
+    torch.testing.assert_close(base.grad[2], dy[2:].T @ x[2:])
+
+
+@_cpu
 @pytest.mark.parametrize(
-    ("weight_dtype", "recipe", "needs_dual_axis"), [("mxfp4", "W4A8", True), ("mxfp8", "E4M3", False)]
+    ("weight_dtype", "grad_dtype", "recipe", "needs_dual_axis"),
+    [("mxfp4", None, "W4A8", True), ("mxfp8", "mxfp8_e5m2", "HYBRID", False)],
 )
-def test_mx_grouped_forward_only_dispatch(monkeypatch, weight_dtype, recipe, needs_dual_axis):
+def test_mx_grouped_forward_only_dispatch(monkeypatch, weight_dtype, grad_dtype, recipe, needs_dual_axis):
     x = torch.empty(3, 32, dtype=torch.bfloat16)
     w = x.new_empty(2, 64, 32).transpose(1, 2)
     ends = torch.tensor([0, 3])
@@ -207,7 +318,7 @@ def test_mx_grouped_forward_only_dispatch(monkeypatch, weight_dtype, recipe, nee
     monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
     monkeypatch.setattr(torchao_ascend, "_mx_grouped_config", torchao_ascend._mx_grouped_config.__wrapped__)
     with torch.no_grad():
-        assert torchao_ascend.grouped_projection(weight_dtype, "mxfp8", None, 32)(x, w, ends) is result
+        assert torchao_ascend.grouped_projection(weight_dtype, "mxfp8", grad_dtype)(x, w, ends) is result
 
 
 @_cpu
@@ -283,7 +394,7 @@ def test_ascend_projection_and_gradients(ascend_950, weight_dtype, input_dtype, 
     gradients = torch.autograd.grad(actual, params, dy)
     references = torch.autograd.grad(expected, params, dy)
     tolerance = 0.20 if weight_dtype == "mxfp4" else 0.16 if weight_dtype == "hifp8" else 0.12
-    if not grouped and weight_dtype == "hifp8":
+    if weight_dtype == "hifp8":
         tolerance = 0.09  # Distinguish the training ranges from native per-tensor scaling.
     for result, reference in zip((actual, *gradients), (expected, *references)):
         assert result.shape == reference.shape and result.dtype == reference.dtype
@@ -301,6 +412,48 @@ def test_dense_mxfp8_block_scaling(ascend_950, grad_dtype, expected):
     y.backward(torch.full_like(y, 1.875))
     for tensor in (y, x.grad, layer.weight.grad):
         torch.testing.assert_close(tensor, torch.full_like(x, expected), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires an Ascend NPU")
+@pytest.mark.parametrize(("value", "expected"), [(480.0, 230400.0), (300.0, 82944.0)])
+def test_grouped_mxfp8_block_scaling(ascend_950, value, expected):
+    # 480 distinguishes RCEIL from FLOOR. 300 detects an accidental BF16 dW.
+    x = torch.zeros(64, 64, device="npu", dtype=torch.bfloat16)
+    w = x.new_zeros(3, 128, 64)
+    dy = x.new_zeros(64, 128)
+    x[0, 0] = w[0, 0, 0] = dy[0, 0] = value
+    ends = torch.tensor([17, 17, 64], device=x.device, dtype=torch.int64)
+    project = torchao_ascend.grouped_projection("mxfp8", "mxfp8")
+    with torch.no_grad():
+        eval_output = project(x, w.transpose(1, 2), ends)
+    y = project(x.requires_grad_(), w.requires_grad_().transpose(1, 2), ends)
+    y.backward(dy)
+    for tensor in (eval_output, y, x.grad, w.grad):
+        ref = torch.zeros_like(tensor)
+        ref[(0,) * ref.ndim] = expected
+        torch.testing.assert_close(tensor, ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires an Ascend NPU")
+def test_grouped_w4a16_checkpoint_matches_individual_linears(ascend_950):
+    x = torch.randn(64, 96, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(3, 64, 96, device=x.device, dtype=x.dtype, requires_grad=True)
+    ends = torch.tensor([17, 17, 64], device=x.device, dtype=torch.int64)
+    project = torchao_ascend.grouped_projection("mxfp4", "bf16")
+    dense = torchao_ascend.linear_projection("mxfp4", "bf16")
+
+    def run(tokens, weight):
+        return project(tokens, weight.transpose(1, 2), ends)
+
+    with torch.no_grad():
+        eval_output = run(x, w)
+    y = checkpoint(run, x, w, use_reentrant=True)
+    ref = torch.cat([dense(x[:17], w[0]), dense(x[17:], w[2])])
+    torch.testing.assert_close(y, eval_output, atol=0, rtol=0)
+    torch.testing.assert_close(y, ref)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    torch.testing.assert_close((x.grad, w.grad), torch.autograd.grad(ref, (x, w), dy))
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires an Ascend NPU")
