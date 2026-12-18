@@ -24,6 +24,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 from transformers import DeepseekV4Config, Gemma3TextConfig, Qwen3Config
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
 from transformers.models.gemma3.modeling_gemma3 import Gemma3MLP
@@ -183,6 +184,82 @@ def test_torchao_ascend_projects_gate_up_down_and_preserves_gradients(
     params = (x, *mlp.parameters())
     grad = torch.randn_like(actual)
     torch.testing.assert_close(torch.autograd.grad(actual, params, grad), torch.autograd.grad(expected, params, grad))
+
+
+@_cpu
+def test_ascend_rejects_invalid_mlp_options_before_device_dispatch():
+    from veomni.ops.kernels.gated_mlp.geglu import torchao_ascend as geglu
+    from veomni.ops.kernels.gated_mlp.standard import torchao_ascend as standard
+
+    mlp = _tiny_gemma3_mlp().to(torch.bfloat16)
+    x = torch.ones(1, 64, dtype=torch.bfloat16)
+    recipe = {"input_dtype": "mxfp8", "weight_dtype": "mxfp8"}
+    with pytest.raises(ValueError, match="clamp_dtype"):
+        standard.wrapper(mlp, x, **recipe, clamp_dtype="bf16")
+    with pytest.raises(ValueError, match="tanh-approximate GELU"):
+        geglu.wrapper(mlp, x, **recipe, activation="silu")
+    for option in ("swiglu_limit", "clamp_dtype"):
+        with pytest.raises(TypeError, match=option):
+            geglu.wrapper(mlp, x, **recipe, **{option: None})
+    mlp.up_proj = nn.Sequential(mlp.up_proj)
+    for row in (standard, geglu):
+        with pytest.raises(ValueError, match="wrapped"):
+            row.wrapper(mlp, x, **recipe)
+
+
+@_cpu
+@pytest.mark.parametrize("activation", [None, "gelu_pytorch_tanh", "gelu_python_tanh"])
+@pytest.mark.parametrize("tokens", [0, 3])
+def test_ascend_geglu_projects_all_weights_and_keeps_gradients(monkeypatch, activation, tokens):
+    from veomni.ops import torchao_ascend
+    from veomni.ops.kernels.gated_mlp.geglu import torchao_ascend as geglu
+
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    casts = []
+
+    def cast(weight):
+        casts.append(weight)
+        return weight
+
+    monkeypatch.setattr(torchao_ascend, "_w8_weight", cast)
+    mlp = _mlp_of(nn.Linear(32, 64, bias=False), nn.Linear(32, 64), nn.Linear(64, 32)).to(torch.bfloat16)
+    x = torch.randn(tokens, 2, 32, dtype=torch.bfloat16).transpose(0, 1).requires_grad_()
+    options = {} if activation is None else {"activation": activation}
+    actual = geglu.wrapper(mlp, x, input_dtype="bf16", weight_dtype="mxfp8", **options)
+    expected = _reference(mlp, x, tanh_gelu=True)
+    projections = (mlp.gate_proj, mlp.up_proj, mlp.down_proj)
+    assert [id(w) for w in casts] == ([id(p.weight) for p in projections] if tokens else [])
+    torch.testing.assert_close(actual, expected)
+    params = (x, *mlp.parameters())
+    dy = torch.randn_like(actual)
+    torch.testing.assert_close(torch.autograd.grad(actual, params, dy), torch.autograd.grad(expected, params, dy))
+
+
+@_cpu
+@pytest.mark.parametrize("variant", ["standard", "geglu"])
+def test_ascend_gated_mlp_w4a16_reentrant_checkpoint(monkeypatch, variant):
+    from veomni.ops import torchao_ascend
+    from veomni.ops.kernels.gated_mlp.geglu import torchao_ascend as geglu
+    from veomni.ops.kernels.gated_mlp.standard import torchao_ascend as standard
+
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    monkeypatch.setattr(torchao_ascend, "_mxfp4_roundtrip", lambda w: (w * 16).round() / 16)
+    mlp = _tiny_qwen3_mlp().to(torch.bfloat16)
+    x = torch.randn(2, 3, 64, dtype=torch.bfloat16, requires_grad=True)
+    project = geglu.wrapper if variant == "geglu" else standard.wrapper
+
+    def run(tokens):
+        return project(mlp, tokens, act_dtype="bf16", weight_dtype="mxfp4")
+
+    with torch.no_grad():
+        eval_output = run(x)
+    dy = torch.randn_like(eval_output)
+    params = (x, *mlp.parameters())
+    expected = torch.autograd.grad(run(x), params, dy)
+    actual = checkpoint(run, x, use_reentrant=True)
+    torch.testing.assert_close(actual, eval_output, atol=0, rtol=0)
+    actual.backward(dy)
+    torch.testing.assert_close(tuple(p.grad for p in params), expected)
 
 
 def test_eager_matches_hf():

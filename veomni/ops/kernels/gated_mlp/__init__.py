@@ -31,6 +31,7 @@ from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .geglu import eager as geglu_eager
 from .geglu import liger_kernel as geglu_liger
+from .geglu import torchao_ascend as geglu_torchao_ascend
 from .standard import deepgemm as standard_deepgemm
 from .standard import eager as standard_eager
 from .standard import liger_kernel as standard_liger
@@ -145,4 +146,14 @@ register_op(
     requirement=_MLU,
     requires=("liger_kernel",),
     default=True,
+)
+
+register_op(
+    "gated_mlp",
+    "geglu",
+    "torchao_ascend",
+    wrapper=geglu_torchao_ascend.wrapper,
+    description="Ascend 950 low-precision GeGLU MLP with tanh-approximate GELU via torchao-ascend",
+    requirement=NpuKernelRequirement(),
+    requires=("torchao_ascend", "torchao"),
 )

@@ -1835,7 +1835,8 @@ class OpsImplementationConfig:
             "'qat' (dtype='fp8', SM90+ or ROCm gfx942/gfx950) | "
             "'torchao' (dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4', needs the "
             "'torchao' package) | 'deepgemm' (native FP8 GEMM forward/dgrad/wgrad, dtype='fp8', "
-            "SiLU only, SM90/SM100) | 'torchao_ascend' (Ascend 950, requires input_dtype and weight_dtype) | 'eager'. "
+            "SiLU only, SM90/SM100) | 'torchao_ascend' (Ascend 950, standard and geglu, "
+            "requires input_dtype and weight_dtype) | 'eager'. "
             "Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
         },
     )

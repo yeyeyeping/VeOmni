@@ -285,6 +285,7 @@ _BUILTIN_ENTRIES = (
     ("gated_mlp", "geglu", "eager", "any", _ANY, ()),
     ("gated_mlp", "geglu", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
     ("gated_mlp", "geglu", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
+    ("gated_mlp", "geglu", "torchao_ascend", "npu", _NPU, ("torchao_ascend", "torchao")),
 )
 
 

@@ -20,7 +20,7 @@ from torch import Tensor, nn
 from ....activation import apply_activation
 from ....torchao_ascend import linear_projection
 from .._module import render
-from .eager import ClampDtype, apply_gate_up_clamp, optional_bias
+from .eager import CLAMP_DTYPES, ClampDtype, apply_gate_up_clamp, optional_bias
 
 
 def wrapper(
@@ -37,6 +37,8 @@ def wrapper(
     clamp_dtype: ClampDtype = "input",
 ) -> Tensor:
     """Project gate, up and down with one recipe and the requested clamp precision."""
+    if clamp_dtype not in CLAMP_DTYPES:
+        raise ValueError(f"clamp_dtype must be one of {CLAMP_DTYPES}, got {clamp_dtype!r}.")
     gate_w, gate_b, up_w, up_b, down_w, down_b = render(mlp, impl="torchao_ascend", activation=activation).weights
     project = linear_projection(
         input_dtype=input_dtype,

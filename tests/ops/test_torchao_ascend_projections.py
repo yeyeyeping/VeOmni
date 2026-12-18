@@ -24,8 +24,9 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.ops import torchao_ascend
+from veomni.ops import resolve_op, torchao_ascend
 from veomni.ops.kernels.linear.standard import torchao_ascend as linear_ascend
+from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.import_utils import is_package_available
 
 
@@ -300,6 +301,33 @@ def test_dense_mxfp8_block_scaling(ascend_950, grad_dtype, expected):
     y.backward(torch.full_like(y, 1.875))
     for tensor in (y, x.grad, layer.weight.grad):
         torch.testing.assert_close(tensor, torch.full_like(x, expected), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires an Ascend NPU")
+@pytest.mark.parametrize("variant", ["standard", "geglu"])
+@pytest.mark.parametrize("grad_dtype", [None, "mxfp8_e5m2"], ids=["e4m3", "hybrid"])
+def test_ascend_gated_mlp_matches_three_linear_calls(ascend_950, variant, grad_dtype):
+    mlp = torch.nn.Module()
+    mlp.gate_proj = torch.nn.Linear(64, 128, bias=False)
+    mlp.up_proj = torch.nn.Linear(64, 128)
+    mlp.down_proj = torch.nn.Linear(128, 64)
+    mlp.to(device="npu", dtype=torch.bfloat16)
+    x = torch.randn(2, 32, 64, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    recipe = {"input_dtype": "mxfp8", "weight_dtype": "mxfp8", "grad_dtype": grad_dtype}
+    row = resolve_op("gated_mlp", variant, "torchao_ascend").wrapper
+    options = {"swiglu_limit": 0.3, "clamp_dtype": "fp32"} if variant == "standard" else {}
+    actual = row(mlp, x, **recipe, **options)
+    gate = linear_ascend.wrapper(mlp.gate_proj, x, **recipe)
+    up = linear_ascend.wrapper(mlp.up_proj, x, **recipe)
+    if variant == "standard":
+        hidden = F.silu(gate.float().clamp(max=0.3)) * up.float().clamp(-0.3, 0.3)
+    else:
+        hidden = F.gelu(gate, approximate="tanh") * up
+    expected = linear_ascend.wrapper(mlp.down_proj, hidden.to(x.dtype), **recipe)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    dy = torch.randn_like(actual)
+    params = (x, *mlp.parameters())
+    torch.testing.assert_close(torch.autograd.grad(actual, params, dy), torch.autograd.grad(expected, params, dy))
 
 
 def test_w4a16_native_eval_and_reentrant_checkpoint(ascend_950):
