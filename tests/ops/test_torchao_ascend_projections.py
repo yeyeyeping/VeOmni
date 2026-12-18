@@ -1,0 +1,340 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+# Copyright 2026 Huawei Technologies Co., Ltd.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+"""Contract and accelerator checks for VeOmni's torchao_ascend quantized projections."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.ops import torchao_ascend
+from veomni.ops.kernels.linear.standard import torchao_ascend as linear_ascend
+from veomni.utils.import_utils import is_package_available
+
+
+_cpu = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+@_cpu
+@pytest.mark.parametrize(
+    ("weight", "act", "grad", "block", "error"),
+    [
+        (None, "bf16", None, 32, ValueError),
+        ("mxfp8", None, None, 32, ValueError),
+        ("hifp4", "hifp8", None, 32, NotImplementedError),
+        ("mxfp4", "mxfp4", None, 32, NotImplementedError),
+        ("hifp8", "bf16", None, 32, ValueError),
+        ("mxfp8", "bf16", "mxfp8", 32, ValueError),
+        ("mxfp4", "bf16", "bf16", 32, ValueError),
+        ("mxfp8", "mxfp8", "", 32, ValueError),
+        ("hifp8", "hifp8", "mxfp8_e5m2", 32, ValueError),
+        ("mxfp4", "mxfp8", "mxfp8_e5m2", 32, ValueError),
+        ("mxfp8", "mxfp8", None, 16, ValueError),
+    ],
+)
+def test_invalid_recipe_before_device_dispatch(weight, act, grad, block, error):
+    with pytest.raises(error):
+        torchao_ascend.linear_projection(weight, act, grad, block)
+
+
+@_cpu
+@pytest.mark.parametrize("projection", [torchao_ascend.linear_projection, torchao_ascend.grouped_projection])
+def test_input_dtype_alias_and_conflicts(projection):
+    for options in ({"input_dtype": "bf16"}, {"act_dtype": "bf16"}, {"input_dtype": "bf16", "act_dtype": "bf16"}):
+        assert callable(projection(weight_dtype="mxfp4", **options))
+    with pytest.raises(ValueError, match="Conflicting"):
+        projection(weight_dtype="mxfp8", input_dtype="mxfp8", act_dtype="bf16")
+
+
+@_cpu
+@pytest.mark.parametrize(
+    ("weight", "grad", "mode", "expected_weight", "expected_grad", "scale"),
+    [
+        ("mxfp8", None, None, torch.float8_e4m3fn, torch.float8_e4m3fn, "RCEIL"),
+        ("mxfp8", "mxfp8", "floor", torch.float8_e4m3fn, torch.float8_e4m3fn, "FLOOR"),
+        ("mxfp8", "mxfp8_e5m2", None, torch.float8_e4m3fn, torch.float8_e5m2, "FLOOR"),
+        ("mxfp8", "mxfp8_e5m2", "rceil", torch.float8_e4m3fn, torch.float8_e5m2, "RCEIL"),
+        ("mxfp4", None, None, torch.float4_e2m1fn_x2, torch.float8_e4m3fn, "FLOOR"),
+    ],
+)
+def test_dense_mx_operands(monkeypatch, weight, grad, mode, expected_weight, expected_grad, scale):
+    def apply(x, w, xd, wd, gd, block, kernel, dim0, dim1, rounding, hp, owner, mode):
+        assert (xd, wd, gd) == (torch.float8_e4m3fn, expected_weight, expected_grad)
+        assert (block, kernel, dim0, dim1, rounding, hp, owner, mode) == (
+            32,
+            "auto",
+            None,
+            None,
+            scale,
+            False,
+            None,
+            "jit_quant",
+        )
+        return F.linear(x, w)
+
+    def load():
+        return (
+            SimpleNamespace(apply=apply),
+            SimpleNamespace(AUTO="auto"),
+            SimpleNamespace(RCEIL="RCEIL", FLOOR="FLOOR"),
+        )
+
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    monkeypatch.setattr(torchao_ascend, "_load_mx_mm", load)
+    layer = torch.nn.Linear(32, 64, dtype=torch.bfloat16)
+    x = torch.randn(2, 32, dtype=torch.bfloat16)
+    actual = linear_ascend.wrapper(
+        layer, x, input_dtype="mxfp8", weight_dtype=weight, grad_dtype=grad, scale_calculation_mode=mode
+    )
+    torch.testing.assert_close(actual, F.linear(x, layer.weight) + layer.bias)
+
+
+@_cpu
+@pytest.mark.parametrize(
+    ("inputs", "weight", "mode"),
+    [
+        ("mxfp8", "mxfp8", "ceil"),
+        ("mxfp8", "mxfp8", ""),
+        ("mxfp8", "mxfp4", "rceil"),
+        ("bf16", "mxfp4", "floor"),
+        ("bf16", "mxfp8", "rceil"),
+        ("hifp8", "hifp8", "floor"),
+    ],
+)
+def test_reject_unavailable_dense_scaling(inputs, weight, mode):
+    with pytest.raises(ValueError, match="scale_calculation_mode"):
+        torchao_ascend.linear_projection(input_dtype=inputs, weight_dtype=weight, scale_calculation_mode=mode)
+
+
+@_cpu
+def test_hifp8_per_tensor_linear(monkeypatch):
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+
+    def project(x, weight, bias, *, config):
+        assert (config.input_dst_type_max, config.weight_dst_type_max, config.grad_dst_type_max) == (15.0, 15.0, 224.0)
+        return F.linear(x, weight, bias)
+
+    hif8 = SimpleNamespace(HiFloat8LinearConfig=SimpleNamespace, hifloat8_linear=project)
+    monkeypatch.setattr(torchao_ascend, "_load_backend", lambda: SimpleNamespace(hifloat8=hif8))
+    monkeypatch.setattr(torchao_ascend, "_hifloat8_config", torchao_ascend._hifloat8_config.__wrapped__)
+    layer = torch.nn.Linear(64, 16, dtype=torch.bfloat16)
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    for grad_dtype in (None, "hifp8"):
+        y = linear_ascend.wrapper(
+            layer, x, weight_dtype="hifp8", input_dtype="hifp8", grad_dtype=grad_dtype, block_size=16
+        )
+        torch.testing.assert_close(y, layer(x))
+
+
+@_cpu
+@pytest.mark.parametrize("reentrant", [None, False, True])
+def test_w4a16_eval_and_checkpoint_keep_ste(monkeypatch, reentrant):
+    # Substitute only the hardware cast. The real projection must keep X unrounded,
+    # use the rounded weight for dX, and propagate the full dW to the master.
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    monkeypatch.setattr(torchao_ascend, "_mxfp4_roundtrip", lambda w: (w * 8).round() / 8)
+    layer = torch.nn.Linear(32, 64, dtype=torch.bfloat16)
+    x = torch.randn(2, 3, 32, dtype=torch.bfloat16, requires_grad=True)
+
+    def project(tokens):
+        return linear_ascend.wrapper(layer, tokens, act_dtype="bf16", weight_dtype="mxfp4")
+
+    with torch.no_grad():
+        rounded = (layer.weight * 8).round() / 8
+        expected = F.linear(x, rounded, layer.bias)
+        torch.testing.assert_close(project(x), expected)
+    y = project(x) if reentrant is None else checkpoint(project, x, use_reentrant=reentrant)
+    torch.testing.assert_close(y, expected)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    torch.testing.assert_close(x.grad, dy @ rounded)
+    torch.testing.assert_close(layer.weight.grad, dy.flatten(0, 1).t() @ x.detach().flatten(0, 1))
+    torch.testing.assert_close(layer.bias.grad, dy.flatten(0, 1).sum(0))
+
+
+@_cpu
+def test_w8a16_grouped_calls_backend_with_out_first_weights_and_counts(monkeypatch):
+    x = torch.randn(5, 32, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(3, 32, 64, dtype=x.dtype, requires_grad=True)
+    ends = torch.tensor([2, 2, 5])
+
+    def fake_quant(weight, block_size):
+        assert block_size == 32
+        torch.testing.assert_close(weight, w.transpose(1, 2))
+        return weight
+
+    def grouped_mm(tokens, weights, counts):
+        torch.testing.assert_close(counts, torch.tensor([2, 0, 3]))
+        return torch.cat(
+            [F.linear(chunk, expert) for chunk, expert in zip(tokens.split(counts.tolist()), weights, strict=True)]
+        )
+
+    qat = SimpleNamespace(MXFP8FakeQuantization=SimpleNamespace(apply=fake_quant), w8a16_grouped_matmul=grouped_mm)
+    monkeypatch.setattr(torchao_ascend, "_load_backend", lambda: SimpleNamespace(mxfp8_qat=qat))
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    result = torchao_ascend.grouped_projection("mxfp8", "bf16", None, 32)(x, w, ends)
+    torch.testing.assert_close(result, torch.cat((x[:2] @ w[0], x[2:] @ w[2])))
+    result.sum().backward()
+    torch.testing.assert_close(w.grad[1], torch.zeros_like(w[1]))
+
+
+@_cpu
+def test_cpu_is_rejected_even_for_empty_input():
+    with pytest.raises(RuntimeError, match="Ascend 950"):
+        torchao_ascend.linear_projection("mxfp8", "mxfp8", None, 32)(torch.empty(0, 32), torch.empty(32, 32))
+
+
+@_cpu
+@pytest.mark.parametrize(
+    ("weight_dtype", "recipe", "needs_dual_axis"), [("mxfp4", "W4A8", True), ("mxfp8", "E4M3", False)]
+)
+def test_mx_grouped_forward_only_dispatch(monkeypatch, weight_dtype, recipe, needs_dual_axis):
+    x = torch.empty(3, 32, dtype=torch.bfloat16)
+    w = x.new_empty(2, 64, 32).transpose(1, 2)
+    ends = torch.tensor([0, 3])
+    result = x.new_empty(3, 64)
+
+    def mx_grouped(tokens, weights, group_list, config, *, grad_enabled, group_list_type):
+        assert tokens is x and group_list is ends
+        assert weights.is_contiguous() and weights.shape == w.shape
+        assert config == recipe
+        assert grad_enabled is needs_dual_axis and group_list_type == 0
+        return result
+
+    def make_config(*, quant_format):
+        return quant_format
+
+    backend = SimpleNamespace(mxfp8=SimpleNamespace(mx_quant_group_gemm=mx_grouped, MXFP8LinearConfig=make_config))
+    monkeypatch.setattr(torchao_ascend, "_load_backend", lambda: backend)
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    monkeypatch.setattr(torchao_ascend, "_mx_grouped_config", torchao_ascend._mx_grouped_config.__wrapped__)
+    with torch.no_grad():
+        assert torchao_ascend.grouped_projection(weight_dtype, "mxfp8", None, 32)(x, w, ends) is result
+
+
+@_cpu
+def test_invalid_projection_shapes_and_group_metadata(monkeypatch):
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    linear = torchao_ascend.linear_projection("mxfp8", "mxfp8", None, 32)
+    grouped = torchao_ascend.grouped_projection("mxfp8", "mxfp8", None, 32)
+    x = torch.empty(0, 32, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="divisible by 32"):
+        linear(x, x.new_empty(33, 32))
+    with pytest.raises(ValueError, match="bias"):
+        linear(x, x.new_empty(64, 32), x.new_empty(32))
+    for ends in (torch.zeros(2, dtype=torch.int32), torch.zeros(3, dtype=torch.int64)):
+        with pytest.raises(ValueError, match="int64 cumulative count per expert"):
+            grouped(x, x.new_empty(2, 32, 64), ends)
+
+
+@_cpu
+def test_empty_projections_keep_both_weight_gradients(monkeypatch):
+    monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
+    linear = torchao_ascend.linear_projection("mxfp8", "mxfp8", None, 32)
+    grouped = torchao_ascend.grouped_projection("mxfp8", "mxfp8", None, 32)
+    x = torch.empty(0, 32, dtype=torch.bfloat16, requires_grad=True)
+    dense = torch.randn(64, 32, dtype=x.dtype, requires_grad=True)
+    experts = torch.randn(3, 64, 32, dtype=x.dtype, requires_grad=True)
+    y = linear(x, dense)
+    z = grouped(y, experts, torch.zeros(3, dtype=torch.int64))
+    z.sum().backward()
+    assert z.shape == x.shape and x.grad is not None
+    for weight in (dense, experts):
+        torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
+
+
+@pytest.fixture
+def ascend_950():
+    pytest.importorskip("torch_npu")
+    if not all(is_package_available(pkg) for pkg in ("torchao_ascend", "torchao")):
+        pytest.skip("Requires torchao and torchao-ascend")
+    device = torch.get_device_module("npu")
+    if not device.is_available() or not any(s in device.get_device_name() for s in ("Ascend950", "Ascend910_95")):
+        pytest.skip("Requires an Ascend 950 NPU")
+
+
+@pytest.mark.parametrize(
+    ("weight_dtype", "input_dtype", "grad_dtype"),
+    [
+        ("mxfp8", "mxfp8", None),
+        ("hifp8", "hifp8", None),
+        ("mxfp4", "bf16", None),
+        ("mxfp4", "mxfp8", None),
+        ("mxfp8", "bf16", None),
+        ("mxfp8", "mxfp8", "mxfp8_e5m2"),
+    ],
+)
+@pytest.mark.parametrize("grouped", [False, True])
+def test_ascend_projection_and_gradients(ascend_950, weight_dtype, input_dtype, grad_dtype, grouped):
+    torch.manual_seed(17)
+    recipe = (weight_dtype, input_dtype, grad_dtype, 32)
+    x = torch.randn(64, 64, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    shape = (3, 64, 128) if grouped else (128, 64)
+    w = torch.randn(shape, device=x.device, dtype=x.dtype, requires_grad=True)
+    if grouped:
+        ends = torch.tensor([32, 32, 64], device=x.device, dtype=torch.int64)
+        expected = torch.cat([x[:32] @ w[0], x[32:] @ w[2]])
+        actual = torchao_ascend.grouped_projection(*recipe)(x, w, ends)
+        params = (x, w)
+    else:
+        bias = torch.randn(128, device=x.device, dtype=x.dtype, requires_grad=True)
+        expected = F.linear(x.reshape(2, 32, 64), w, bias)
+        actual = torchao_ascend.linear_projection(*recipe)(x.reshape(2, 32, 64), w, bias)
+        params = (x, w, bias)
+    dy = torch.randn_like(expected)
+    gradients = torch.autograd.grad(actual, params, dy)
+    references = torch.autograd.grad(expected, params, dy)
+    tolerance = 0.20 if weight_dtype == "mxfp4" else 0.16 if weight_dtype == "hifp8" else 0.12
+    if not grouped and weight_dtype == "hifp8":
+        tolerance = 0.09  # Distinguish the training ranges from native per-tensor scaling.
+    for result, reference in zip((actual, *gradients), (expected, *references)):
+        assert result.shape == reference.shape and result.dtype == reference.dtype
+        relative_error = (result.float() - reference.float()).norm() / reference.float().norm()
+        assert relative_error.item() < tolerance
+
+
+@pytest.mark.parametrize(("mode", "expected"), [(None, 225.0), ("floor", 196.0)])
+def test_dense_mxfp8_block_scaling(ascend_950, mode, expected):
+    # A block of 1.875 clips to 1.75 with FLOOR. RCEIL preserves it exactly.
+    layer = torch.nn.Linear(64, 64, device="npu", dtype=torch.bfloat16, bias=False)
+    torch.nn.init.constant_(layer.weight, 1.875)
+    x = torch.full_like(layer.weight, 1.875, requires_grad=True)
+    y = linear_ascend.wrapper(layer, x, input_dtype="mxfp8", weight_dtype="mxfp8", scale_calculation_mode=mode)
+    y.backward(torch.full_like(y, 1.875))
+    for tensor in (y, x.grad, layer.weight.grad):
+        torch.testing.assert_close(tensor, torch.full_like(x, expected), atol=0, rtol=0)
+
+
+def test_w4a16_native_eval_and_reentrant_checkpoint(ascend_950):
+    # 96 features require the NPU cast to pad one 32-element block.
+    layer = torch.nn.Linear(96, 64, device="npu", dtype=torch.bfloat16)
+    x = torch.randn(3, 2, 96, device="npu", dtype=torch.bfloat16).transpose(0, 1).requires_grad_()
+
+    def project(tokens):
+        return linear_ascend.wrapper(layer, tokens, input_dtype="bf16", weight_dtype="mxfp4")
+
+    with torch.no_grad():
+        y_eval = project(x)
+    y = checkpoint(project, x, use_reentrant=True)
+    torch.testing.assert_close(y, y_eval, atol=0, rtol=0)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    assert torch.isfinite(x.grad).all()
+    torch.testing.assert_close(layer.weight.grad, dy.reshape(-1, 64).t() @ x.detach().reshape(-1, 96))

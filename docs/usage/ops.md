@@ -10,9 +10,9 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | RMSNorm | `rms_norm_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` | `liger_kernel` (GPU/MLU), `torch_npu` (NPU) |
 | RoPE | `rotary_pos_emb_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` | `liger_kernel` (GPU/MLU), `torch_npu` (NPU) |
 | Vision RoPE | `rotary_pos_emb_vision_implementation` | `eager`, `liger_kernel`, `torch_npu` | `liger_kernel` (GPU/MLU), `torch_npu` (NPU), `eager` (fallback) |
-| Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat`, `torchao`, `deepgemm` | `liger_kernel` (GPU/MLU), `eager` (NPU). Call kwargs (not config): `activation=...`, optional `swiglu_limit=...`, and `clamp_dtype="fp32"\|"input"` (`standard` only; DeepSeek-V4 keeps `fp32`, GLM-5 passes `input`; `qat`/`torchao` default to `input` and honor explicit `fp32`; `deepgemm` always clamps in model dtype and refuses `clamp_dtype!="input"` when `swiglu_limit` is set) |
-| Dense projection | `linear_implementation` | `eager`, `qat`, `torchao`, `deepgemm` | `eager` |
-| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
+| Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat`, `torchao`, `deepgemm`, `torchao_ascend` | `liger_kernel` (GPU/MLU), `eager` (NPU). Call kwargs (not config): `activation=...`, optional `swiglu_limit=...`, and `clamp_dtype="fp32"\|"input"` (`standard` only; DeepSeek-V4 keeps `fp32`, GLM-5 passes `input`; `qat`/`torchao` default to `input` and honor explicit `fp32`; `deepgemm` always clamps in model dtype and refuses `clamp_dtype!="input"` when `swiglu_limit` is set) |
+| Dense projection | `linear_implementation` | `eager`, `qat`, `torchao`, `deepgemm`, `torchao_ascend` | `eager` |
+| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_mlu`, `torchao_ascend` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
 | Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss` | `liger_kernel` (GPU/MLU), `chunk_loss` (NPU) |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` | `triton` (GPU), `eager` (NPU) |
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
@@ -56,6 +56,54 @@ This setting is independent of the DSA indexer and attention implementations.
   ```
 - **DeepGEMM FP8 MoE**: opt in with `moe_implementation: deepgemm` on NVIDIA SM90/SM100 (requires CUDA, SiLU activation, and one GPU per process; optional `fsdp_config.low_precision_all_gather: [fp8]` requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
 - **Low-precision (`torchao`)**: install `--extra float8` and see [Low-Precision Training](low_precision_training.md). Note that optional extras (`float8`, `magi`) are excluded from default CI.
+
+### Ascend 950 TorchAO (`torchao_ascend`)
+
+The `torchao_ascend` op selections require `torchao` and `torchao-ascend` (no external FSDP adapter package is needed). VeOmni resolves the operand formats and imports `torchao_ascend` before loading the patched `torchao` MX kernels.
+
+Each family takes its own operand formats and supports per-site `overrides` on models that bind `VeomniOp(..., site=...)` (such as Qwen3, Llama, and DeepSeek-V4).
+
+```yaml
+model:
+  ops_implementation:
+    linear_implementation:
+      name: torchao_ascend
+      kwargs: {input_dtype: mxfp8, weight_dtype: mxfp8, scale_calculation_mode: rceil}
+      overrides:
+        - site: 'layers\.0\..*'
+          name: eager
+        - site: 'layers\.\d+\.o_a_proj'  # DeepSeek-V4 grouped linear site
+          name: eager
+    gated_mlp_implementation:
+      name: torchao_ascend
+      kwargs: {input_dtype: mxfp8, weight_dtype: mxfp8}
+      overrides:
+        - site: 'layers\.0\.mlp'
+          name: eager
+    moe_implementation:
+      name: torchao_ascend
+      kwargs: {input_dtype: mxfp8, weight_dtype: mxfp8}
+      overrides:
+        - site: 'layers\.0\.experts'
+          name: fused_npu
+```
+
+| `input_dtype` | `weight_dtype` | `grad_dtype` (incoming dY) | Computation |
+|---|---|---|---|
+| `mxfp8` | `mxfp8` | `mxfp8` or omitted | MXFP8 E4M3 |
+| `mxfp8` | `mxfp8` | `mxfp8_e5m2` | Hybrid with E5M2 gradients |
+| `hifp8` | `hifp8` | `hifp8` or omitted | Per-tensor HiFloat8 |
+| `mxfp8` | `mxfp4` | `mxfp8` or omitted | MXFP4 weights converted to MXFP8 for matrix multiplication |
+| `bf16` | `mxfp4` | Omit | Weight-only MXFP4 QAT |
+| `bf16` | `mxfp8` | Omit | Weight-only MXFP8 QAT |
+
+Set both `input_dtype` and `weight_dtype`. Older configs may use `act_dtype` for `input_dtype`. Conflicting values are rejected, so use the same spelling in site overrides as in the parent selection. Use local BF16 operands after block-level FSDP unsharding, or FP32 operands under BF16 NPU autocast. MX formats use blocks of 32. Omit `block_size` for per-tensor HiFloat8.
+
+- `linear` and the gate, up and down projections of `gated_mlp` share the same dense implementation. HiFloat8 uses target maxima of 15 for inputs and weights and 224 for dY. The NPU runtime must support `dst_type_max` in `npu_dynamic_quant`. Gated MLP accepts `clamp_dtype: input` (default) or `fp32`.
+- For dense MXFP8 inputs and weights, `scale_calculation_mode` selects how to compute the block scales for X, W and dY. E4M3 defaults to `rceil` to match the GPU recipe. Hybrid defaults to `floor`. Both support either value. Use `floor` when resuming an older FLOOR run. Omit this option for other formats and routed experts.
+- RCEIL requires the `jit_quant` fix in [torchao-ascend PR #356](https://gitcode.com/Ascend/torchao-ascend/pull/356) or an equivalent build. Older builds can silently use FLOOR. On an Ascend 950, run `pytest tests/ops/test_torchao_ascend_projections.py -k dense_mxfp8_block_scaling` to check the output and both gradients.
+- Dense weight-only QAT keeps BF16 activations and uses a straight-through weight gradient. W4A16 rounds the weight to MXFP4 with FLOOR, including during evaluation and reentrant checkpointing. The master parameter stays in the original `nn.Linear`.
+- Routed experts use separate grouped kernels with cumulative expert ends. The dense scaling and checkpoint changes do not apply to grouped kernels. W4A16 grouped QAT still requires gradients enabled.
 
 ## Attention Adapter Contract
 
