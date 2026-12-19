@@ -630,6 +630,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
         self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
 
+        # Keep the narrow per-head gates in the model dtype. Only the three
+        # large projections participate in the linear implementation selection.
+        linear_impl = config.ops_config.linear_implementation
+        site = f"layers.{layer_idx}.linear_attn"
+        self.veomni_in_proj_qkv = VeomniOp("linear", "standard", linear_impl, site=f"{site}.in_proj_qkv")
+        self.veomni_in_proj_z = VeomniOp("linear", "standard", linear_impl, site=f"{site}.in_proj_z")
+        self.veomni_out_proj = VeomniOp("linear", "standard", linear_impl, site=f"{site}.out_proj")
+
     @force_accelerate_hooks("conv1d")
     def forward(
         self,
@@ -664,9 +672,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             conv_state = cache_params.conv_states[self.layer_idx]
             recurrent_state = cache_params.recurrent_states[self.layer_idx]
 
-        mixed_qkv = self.in_proj_qkv(hidden_states)
+        mixed_qkv = self.veomni_in_proj_qkv(self.in_proj_qkv, hidden_states)
 
-        z = self.in_proj_z(hidden_states)
+        z = self.veomni_in_proj_z(self.in_proj_z, hidden_states)
         z = z.reshape(batch_size, seq_len, -1, self.head_v_dim)
 
         b = self.in_proj_b(hidden_states)
@@ -860,7 +868,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
 
-        output = self.out_proj(core_attn_out)
+        output = self.veomni_out_proj(self.out_proj, core_attn_out)
         return output
 
     def _get_local_conv1d_weight(self, ulysses_rank: int, local_key_dim: int, local_value_dim: int) -> torch.Tensor:
@@ -912,6 +920,12 @@ class Qwen3_5Attention(nn.Module):
         self.k_norm = Qwen3_5RMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
         self.veomni_rope = VeomniOp("rope", "partial", self.config.ops_config.rotary_pos_emb_implementation)
         self.veomni_attn = VeomniOp("attention", "standard", self.config.ops_config.attn_implementation)
+        linear_impl = config.ops_config.linear_implementation
+        site = f"layers.{layer_idx}.self_attn"
+        self.veomni_q_proj = VeomniOp("linear", "standard", linear_impl, site=f"{site}.q_proj")
+        self.veomni_k_proj = VeomniOp("linear", "standard", linear_impl, site=f"{site}.k_proj")
+        self.veomni_v_proj = VeomniOp("linear", "standard", linear_impl, site=f"{site}.v_proj")
+        self.veomni_o_proj = VeomniOp("linear", "standard", linear_impl, site=f"{site}.o_proj")
 
     def forward(
         self,
@@ -925,13 +939,13 @@ class Qwen3_5Attention(nn.Module):
         hidden_shape = (*input_shape, -1, self.head_dim)
 
         query_states, gate = torch.chunk(
-            self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
+            self.veomni_q_proj(self.q_proj, hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
         )
         gate = gate.reshape(*input_shape, -1)
 
         query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
-        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        key_states = self.k_norm(self.veomni_k_proj(self.k_proj, hidden_states).view(hidden_shape)).transpose(1, 2)
+        value_states = self.veomni_v_proj(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
         query_states, key_states = self.veomni_rope(query_states, key_states, cos, sin)
@@ -960,7 +974,7 @@ class Qwen3_5Attention(nn.Module):
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = attn_output * torch.sigmoid(gate)
 
-        attn_output = self.o_proj(attn_output)
+        attn_output = self.veomni_o_proj(self.o_proj, attn_output)
         return attn_output, attn_weights
 
 

@@ -35,6 +35,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 )
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNormGated
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import (
     assert_eager_matches_hf,
     eager_ops_config,
@@ -125,6 +126,42 @@ def _pin_hf_gdn_to_torch(model: torch.nn.Module, monkeypatch) -> None:
             replacement = Qwen3_5RMSNormGated(gdn.head_v_dim, eps=gdn.layer_norm_epsilon).to(device)
             replacement.weight.data.copy_(gdn.norm.weight.detach().to(device))
             gdn.norm = replacement
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("include_gdn", [False, True])
+def test_qwen3_5_mxfp8_projection_coverage(monkeypatch, include_gdn):
+    """Check which weights actually reach MXFP8, including the GDN opt-out."""
+    pytest.importorskip("torchao")
+    from veomni.ops import torchao as torchao_ops
+
+    config = _tiny_text_config(layer_types=["linear_attention", "full_attention"])
+    ops = eager_ops_config()
+    mxfp8 = {"name": "torchao", "kwargs": {"dtype": "mxfp8", "emulated": True}}
+    ops.linear_implementation = dict(mxfp8)
+    if not include_gdn:
+        ops.linear_implementation["overrides"] = [{"site": r"layers\.[0-9]+\.linear_attn\..+", "name": "eager"}]
+    ops.gated_mlp_implementation = mxfp8
+    model = _build_causal(config, ops).eval()
+    names = {id(m.weight): name for name, m in model.named_modules() if isinstance(m, torch.nn.Linear)}
+    calls = []
+    original = torchao_ops.torchao_mxfp8_linear
+
+    def record(x, weight, bias=None, *, emulated):
+        calls.append(names[id(weight)])
+        return original(x, weight, bias, emulated=emulated)
+
+    monkeypatch.setattr(torchao_ops, "torchao_mxfp8_linear", record)
+    with torch.no_grad():
+        model(
+            input_ids=torch.randint(3, config.vocab_size, (1, 8)), cu_seq_lens_q=_empty_cu_seq_lens(), use_cache=False
+        )
+
+    expected = {f"model.layers.{i}.mlp.{p}_proj" for i in (0, 1) for p in ("gate", "up", "down")}
+    expected.update(f"model.layers.1.self_attn.{p}_proj" for p in ("q", "k", "v", "o"))
+    if include_gdn:
+        expected.update(f"model.layers.0.linear_attn.{p}" for p in ("in_proj_qkv", "in_proj_z", "out_proj"))
+    assert sorted(calls) == sorted(expected)
 
 
 def test_qwen3_5_eager_matches_hf_full_attention():

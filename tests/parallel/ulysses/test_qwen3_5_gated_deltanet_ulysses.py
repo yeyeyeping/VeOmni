@@ -129,6 +129,7 @@ class _TinyQwen3_5Config:
     layer_types: list[str] = field(default_factory=lambda: ["linear_attention"])
     ops_config: SimpleNamespace = field(
         default_factory=lambda: SimpleNamespace(
+            linear_implementation="eager",
             rms_norm_gated_implementation="fla",
             causal_conv1d_implementation="fla",
             chunk_gated_delta_rule_implementation="fla",
