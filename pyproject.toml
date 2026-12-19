@@ -98,11 +98,9 @@ gpu = [
   "hf_transfer",
 ]
 
-# torchao: low-precision `torchao` op rows for `linear` and `gated_mlp`
-# (dynamic FP8 on SM89+, native MXFP8 on SM100+, and NVFP4/MXFP4 QAT). Kept out of `gpu`
-# so GPU jobs that never select `torchao` do not install it, and because it
-# breaks peft 0.18.1's torchao integration; combine with gpu:
-# `uv sync --extra gpu --extra float8 --dev`.
+# Optional for GPU `torchao` and NPU `torchao_ascend` ops. NPU users also
+# install a matching torchao-ascend build separately. Keep torchao opt-in
+# because it breaks peft 0.18.1's torchao integration.
 float8 = [
   "torchao==0.18.0",
 ]
@@ -163,13 +161,15 @@ hyper = [
   "hyper-parallel==1.2.0.dev0",
 ]
 
-# Ascend NPU x86_64 — superset minus CUDA-only kernels (FA2/3/4, FlashQLA).
+# Ascend uses the CPU builds on both host architectures. PyTorch 2.11's
+# Linux wheels on PyPI pull in CUDA even on aarch64. torch-npu 2.11 exposes
+# scale_alg for the grouped MXFP8 weight-gradient quantizer.
 npu = [
-  "torch==2.10.0+cpu",
-  "torch-npu==2.10.0",
-  "torchvision==0.25.0+cpu",
-  "torchaudio==2.10.0+cpu",
-  "torchcodec==0.10.0",
+  "torch==2.11.0+cpu",
+  "torch-npu==2.11.0",
+  "torchvision==0.26.0+cpu",
+  "torchaudio==2.11.0+cpu",
+  "torchcodec==0.12.0+cpu",
   "decorator>=5.2.1",
   "scipy>=1.16.2",
   "av>=14.3.0,<15.0; python_version == '3.11'",
@@ -183,13 +183,13 @@ npu = [
   "hf_transfer",
 ]
 
-# Ascend NPU aarch64 — full superset except torchcodec, which lacks compatible
-# aarch64 wheels. av 14.4.0 has no aarch64 wheel, so pin to 14.2.0 for cp311.
+# Ascend NPU aarch64 omits torchcodec. av 14.4.0 has no aarch64 wheel,
+# so pin to 14.2.0 for cp311.
 npu_aarch64 = [
-  "torch==2.10.0",
-  "torch-npu==2.10.0",
-  "torchvision==0.25.0",
-  "torchaudio==2.10.0",
+  "torch==2.11.0+cpu",
+  "torch-npu==2.11.0",
+  "torchvision==0.26.0+cpu",
+  "torchaudio==2.11.0+cpu",
   "decorator>=5.2.1",
   "scipy>=1.16.2",
   "av>=14.2.0,<14.3; python_version == '3.11'",
@@ -249,14 +249,13 @@ override-dependencies = [
     "torchaudio==2.11.0+rocm7.14.0; (extra == 'rocm')",
     "torchvision==0.27.0+rocm7.14.0; (extra == 'rocm')",
     "torchcodec==0.14.0; (extra == 'rocm')",
-    "torch==2.10.0; (extra == 'npu_aarch64')",
-    "torchaudio==2.10.0; (extra == 'npu_aarch64')",
-    "torchvision==0.25.0; (extra == 'npu_aarch64')",
-    # Adding explicit override for NPU backends - x86 variant (default npu)
-    "torch==2.10.0+cpu; (extra == 'npu')",
-    "torchaudio==2.10.0+cpu; (extra == 'npu')",
-    "torchvision==0.25.0+cpu; (extra == 'npu')",
-    "torchcodec==0.10.0; (extra == 'npu')",
+    "torch==2.11.0+cpu; (extra == 'npu_aarch64')",
+    "torchaudio==2.11.0+cpu; (extra == 'npu_aarch64')",
+    "torchvision==0.26.0+cpu; (extra == 'npu_aarch64')",
+    "torch==2.11.0+cpu; (extra == 'npu')",
+    "torchaudio==2.11.0+cpu; (extra == 'npu')",
+    "torchvision==0.26.0+cpu; (extra == 'npu')",
+    "torchcodec==0.12.0+cpu; (extra == 'npu')",
     # TileKernels 1.0.0 requires TileLang >=0.1.9; FlashQLA 0.1.2 pins ==0.1.9.
     # Kept as an explicit floor so both backends stay on the validated version.
     "tilelang==0.1.9; (extra == 'gpu')",
@@ -300,10 +299,9 @@ magi-to-hstu-cuda = { git = "https://github.com/demonatic/flash-attention.git", 
 # per-extra overrides: an index source there conflicts with npu's pytorch index.
 torch = [
   { index = "pytorch", extra = "npu" },
+  { index = "pytorch", extra = "npu_aarch64" },
   { url = "https://repo.amd.com/rocm/whl-multi-arch/torch-2.12.0%2Brocm7.14.0-cp311-cp311-linux_x86_64.whl", extra = "rocm", marker = "python_version == '3.11'" },
   { url = "https://repo.amd.com/rocm/whl-multi-arch/torch-2.12.0%2Brocm7.14.0-cp312-cp312-linux_x86_64.whl", extra = "rocm", marker = "python_version == '3.12'" },
-    { url = "https://files.pythonhosted.org/packages/78/89/f5554b13ebd71e05c0b002f95148033e730d3f7067f67423026cc9c69410/torch-2.10.0-cp311-cp311-manylinux_2_28_aarch64.whl", extra = 'npu_aarch64', marker = "python_version == '3.11'" },
-  { url = "https://files.pythonhosted.org/packages/cc/af/758e242e9102e9988969b5e621d41f36b8f258bb4a099109b7a4b4b50ea4/torch-2.10.0-cp312-cp312-manylinux_2_28_aarch64.whl", extra = 'npu_aarch64', marker = "python_version == '3.12'" },
   { url = "https://download.pytorch.org/whl/cu130/torch-2.11.0%2Bcu130-cp311-cp311-manylinux_2_28_aarch64.whl", extra = 'gpu', marker = "sys_platform == 'linux' and python_version == '3.11' and platform_machine == 'aarch64'" },
   { url = "https://download.pytorch.org/whl/cu130/torch-2.11.0%2Bcu130-cp312-cp312-manylinux_2_28_aarch64.whl", extra = 'gpu', marker = "sys_platform == 'linux' and python_version == '3.12' and platform_machine == 'aarch64'" },
   { url = "https://download.pytorch.org/whl/cu130/torch-2.11.0%2Bcu130-cp311-cp311-manylinux_2_28_x86_64.whl", extra = 'gpu', marker = "sys_platform == 'linux' and python_version == '3.11' and platform_machine == 'x86_64'" },
@@ -336,6 +334,7 @@ amd-torch-device-gfx950 = { index = "amd-rocm", extra = "rocm" }
 amd-torchvision-device-gfx942 = { index = "amd-rocm", extra = "rocm" }
 amd-torchvision-device-gfx950 = { index = "amd-rocm", extra = "rocm" }
 torchcodec = [
+  { index = "pytorch-cpu", extra = "npu" },
   { url = "https://download.pytorch.org/whl/cpu/torchcodec-0.14.0%2Bcpu-cp311-cp311-manylinux_2_28_x86_64.whl", extra = "rocm", marker = "python_version == '3.11'" },
   { url = "https://download.pytorch.org/whl/cpu/torchcodec-0.14.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl", extra = "rocm", marker = "python_version == '3.12'" },
   { url = "https://download.pytorch.org/whl/cu130/torchcodec-0.12.0%2Bcu130-cp311-cp311-manylinux_2_28_aarch64.whl", extra = "gpu", marker = "sys_platform == 'linux' and python_version == '3.11' and platform_machine == 'aarch64'" },

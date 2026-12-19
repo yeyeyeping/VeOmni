@@ -1,6 +1,6 @@
 # Ascend NPU Support
 
-VeOmni supports training and inference on **Atlas A2**, **Atlas A3**, and **Ascend 950PR/950DT** NPUs using PyTorch 2.10.0, `torch-npu==2.10.0`, and CANN 9.x.
+VeOmni supports training and inference on **Atlas A2**, **Atlas A3**, and **Ascend 950PR/950DT** NPUs. The NPU extras pin PyTorch 2.11.0 and `torch-npu==2.11.0` for CANN 9.1.0. The CANN 9.2.1 Dockerfiles use `torch-npu==2.11.0.post3` from the [Ascend compatibility table](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md).
 
 ## Installation
 
@@ -23,13 +23,15 @@ uv sync --locked --extra npu --extra hyper          # x86_64
 uv sync --locked --extra npu_aarch64 --extra hyper  # ARM / aarch64
 ```
 
+Both NPU extras use the CPU builds of PyTorch, torchvision and torchaudio. When installing with pip, pass `--extra-index-url https://download.pytorch.org/whl/cpu` on both architectures.
+
 ### Optional ARM `torchcodec` Source Build
 
-`npu_aarch64` excludes `torchcodec`; if you need video/audio decoding on ARM, build `torchcodec` `v0.10.0` against CANN (`export CANN_path=/usr/local/Ascend` and `source $CANN_path/ascend-toolkit/set_env.sh`):
+`npu_aarch64` excludes `torchcodec`. For video/audio decoding on ARM, build `torchcodec` `v0.12.0` against CANN (`export CANN_path=/usr/local/Ascend` and `source $CANN_path/ascend-toolkit/set_env.sh`).
 
 ```bash
 cd .. && git clone https://github.com/meta-pytorch/torchcodec.git && cd torchcodec
-git checkout v0.10.0
+git checkout v0.12.0
 cp ../VeOmni/docs/get_started/installation/install_torchcodec_Ascend.sh .
 bash install_torchcodec_Ascend.sh $CANN_path/ascend-toolkit/set_env.sh
 cd ../VeOmni
@@ -40,7 +42,7 @@ cd ../VeOmni
 Standalone Dockerfiles live under `docker/ascend/` (named by CANN version, `torch-npu` version, SoC `910b`/`a3`/`a5`, and arch `.x86`/`.arm`). Build from repo root:
 
 ```bash
-docker build -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_910b.x86 -t veomni:ascend-a2 .
+docker build -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.11.0.post3_910b.x86 -t veomni:ascend-a2 .
 ```
 
 When launching NPU containers, mount the Ascend driver libraries and the three management devices (`/dev/davinci_manager`, `/dev/devmm_svm`, `/dev/hisi_hdc`) alongside `/dev/davinci*`:

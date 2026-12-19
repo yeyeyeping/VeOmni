@@ -167,17 +167,6 @@ def _mx_grouped_config(quant_format: str):
     return _load_backend().mxfp8.MXFP8LinearConfig(quant_format=quant_format)
 
 
-@lru_cache(None)
-def _check_grouped_scale_alg() -> None:
-    """Reject older TorchNPU schemas before launching an E4M3 training forward."""
-    op = getattr(torch.ops.npu, "npu_grouped_dynamic_mx_quant", None)
-    if op is None or not any(arg.name == "scale_alg" for arg in op.default._schema.arguments):
-        raise RuntimeError(
-            "torchao_ascend MXFP8 E4M3 grouped weight gradients require npu_grouped_dynamic_mx_quant "
-            "with scale_alg. Use a compatible torch-npu (e.g. 2.11) and CANN with aclnnGroupedDynamicMxQuantV2."
-        )
-
-
 def _load_mx_grouped_mm():
     """Load TorchAO's functional grouped MM after installing the NPU dispatchers."""
     _load_backend()
@@ -191,9 +180,6 @@ def _load_mx_grouped_mm():
 def _mxfp8_grouped_mm(x: torch.Tensor, weight: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
     """Use the Ascend patch of TorchAO's grouped MM for all-E4M3 only."""
     grouped_mm, kernel_preference, scale_mode = _load_mx_grouped_mm()
-    if torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad):
-        # The patched backward computes dW even when only dX was requested.
-        _check_grouped_scale_alg()
     return grouped_mm(
         x,
         weight,

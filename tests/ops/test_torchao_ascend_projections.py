@@ -236,28 +236,14 @@ def test_grouped_e4m3_uses_rceil_and_keeps_offsets(monkeypatch, grad_dtype, trai
     def load():
         return mm, SimpleNamespace(NPU="npu"), SimpleNamespace(RCEIL="rceil")
 
-    checks = []
     monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
     monkeypatch.setattr(torchao_ascend, "_load_mx_grouped_mm", load)
-    monkeypatch.setattr(torchao_ascend, "_check_grouped_scale_alg", lambda: checks.append(True))
     with torch.set_grad_enabled(training):
         result = torchao_ascend.grouped_projection("mxfp8", "mxfp8", grad_dtype)(x, weight, ends)
-    assert result.requires_grad == training and len(checks) == int(training)
+    assert result.requires_grad == training
     if training:
         result.sum().backward()
         torch.testing.assert_close(base.grad[1], torch.zeros_like(base[1]))
-
-
-@_cpu
-def test_grouped_e4m3_rejects_missing_scale_alg_before_forward(monkeypatch):
-    schema = SimpleNamespace(arguments=[SimpleNamespace(name="blocksize")])
-    op = SimpleNamespace(default=SimpleNamespace(_schema=schema))
-    monkeypatch.setattr(torch.ops, "npu", SimpleNamespace(npu_grouped_dynamic_mx_quant=op))
-    check = torchao_ascend._check_grouped_scale_alg.__wrapped__
-    with pytest.raises(RuntimeError, match="scale_alg"):
-        check()
-    schema.arguments.append(SimpleNamespace(name="scale_alg"))
-    check()
 
 
 @_cpu

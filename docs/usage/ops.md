@@ -59,7 +59,7 @@ This setting is independent of the DSA indexer and attention implementations.
 
 ### Ascend 950 TorchAO (`torchao_ascend`)
 
-The `torchao_ascend` op selections require `torchao` and `torchao-ascend` (no external FSDP adapter package is needed). VeOmni resolves the operand formats and imports `torchao_ascend` before loading the patched `torchao` MX kernels.
+For `torchao_ascend`, add `--extra float8` to the [NPU install command](../hardware_support/ascend_npu.md#installation) to install TorchAO, then install a matching `torchao-ascend` build separately. VeOmni resolves the operand formats and imports `torchao_ascend` before loading the patched `torchao` MX kernels.
 
 Each family takes its own operand formats and supports per-site `overrides` on models that bind `VeomniOp(..., site=...)` (such as Qwen3, Llama, and DeepSeek-V4).
 
@@ -103,7 +103,7 @@ Set both `input_dtype` and `weight_dtype`. Older configs may use `act_dtype` for
 - Routed experts and grouped linear use the same grouped GEMM with cumulative row counts. Empty groups keep their position. HiFloat8 uses 15/15/224 with one scale per tensor across all groups.
 - All-E4M3 uses RCEIL for X, W and dY. Hybrid and W4A8 retain their FLOOR kernels. Scaling is internal to each recipe.
 - Dense RCEIL requires the `jit_quant` fix in [torchao-ascend PR #356](https://gitcode.com/Ascend/torchao-ascend/pull/356) or an equivalent build. Older builds can silently use FLOOR.
-- Grouped E4M3 uses TorchAO's NPU-patched grouped MM with FP8 weight gradients. Training needs `npu_grouped_dynamic_mx_quant` with `scale_alg` and CANN with `aclnnGroupedDynamicMxQuantV2`. The repository's default `torch-npu==2.10.0` lacks this argument. Use a compatible stack such as PyTorch 2.11, TorchNPU 2.11, TorchAO 0.18 and the matching torchao-ascend build. On Ascend 950, run `pytest tests/ops/test_torchao_ascend_projections.py -k mxfp8_block_scaling` to check both dense and grouped outputs and gradients.
+- Grouped E4M3 uses TorchAO's NPU-patched grouped MM with FP8 weight gradients. Both NPU extras pin PyTorch and TorchNPU 2.11.0 so that `npu_grouped_dynamic_mx_quant` accepts `scale_alg`. Training also requires TorchAO 0.18, a matching torchao-ascend build and CANN with `aclnnGroupedDynamicMxQuantV2`. On Ascend 950, run `pytest tests/ops/test_torchao_ascend_projections.py -k mxfp8_block_scaling` to check both dense and grouped outputs and gradients.
 - Dense and grouped weight-only QAT keep BF16 activations and use a straight-through weight gradient. W4A16 rounds weights along the input dimension to MXFP4 with FLOOR, including during evaluation and reentrant checkpointing. The original module owns the master parameter.
 
 ## Attention Adapter Contract

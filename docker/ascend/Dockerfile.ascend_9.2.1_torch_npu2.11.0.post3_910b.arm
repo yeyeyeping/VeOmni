@@ -79,7 +79,7 @@ RUN uv export --frozen --only-group dev --no-emit-project --no-hashes \
     python -m pytest --version
 
 # Match the existing ARM installation path; pip does not install uv groups.
-RUN pip install -e ".[npu_aarch64]" "transformers==5.24.1" "huggingface-hub>=1.31.0,<2.0" && \
+RUN pip install -e ".[npu_aarch64]" "transformers==5.24.1" "huggingface-hub>=1.31.0,<2.0" --extra-index-url https://download.pytorch.org/whl/cpu && \
     python -c "import transformers; assert transformers.__version__ == '5.24.1'"
 
 # Preserve the ARM parquet workaround from the historical Dockerfile.
@@ -89,7 +89,7 @@ RUN pip install "pyarrow==21.0.0" "pandas==2.3.2"
 # local validation can use these wheels after creating a project environment.
 # Discard stale copies inherited from a base image or the build context.
 RUN rm -f /app/torch_npu-*.whl /app/triton-*.whl /app/triton_ascend-*.whl /app/flash_linear_attention_npu-*.whl /app/flash_linear_attention_npu_a2-*.whl /app/flash_linear_attention_npu_a3-*.whl /app/flash_linear_attention_npu_a5-*.whl && \
-    python -m pip download --no-deps --only-binary=:all: --dest /app --index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/ "torch-npu==2.10.0.post7" && \
+    python -m pip download --no-deps --only-binary=:all: --dest /app --index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/ "torch-npu==2.11.0.post3" && \
     python -m pip install --no-deps --force-reinstall /app/torch_npu-*.whl && \
     python -m pip install pybind11 wheel ninja
 
@@ -130,7 +130,7 @@ RUN git clone https://github.com/flashserve/flash-linear-attention-npu /tmp/fla-
 RUN git clone https://github.com/meta-pytorch/torchcodec.git
 
 WORKDIR /app/torchcodec
-RUN git checkout v0.10.0
+RUN git checkout v0.12.0
 
 ENV CANN_PATH=/usr/local/Ascend
 
@@ -141,7 +141,7 @@ RUN bash install_torchcodec_Ascend.sh ${CANN_PATH}/ascend-toolkit/set_env.sh
 WORKDIR /app
 
 # Record the actual resolved Python packages alongside the retained artifacts.
-RUN python -c "from importlib.metadata import version; assert version('torch').split('+')[0] == '2.10.0'; assert version('torch-npu') == '2.10.0.post7'; assert version('triton') == '3.5.0'; assert version('triton-ascend') == '3.2.2'; assert version('transformers') == '5.24.1'" && \
+RUN python -c "from importlib.metadata import version; assert version('torch').split('+')[0] == '2.11.0'; assert version('torch-npu') == '2.11.0.post3'; assert version('triton') == '3.5.0'; assert version('triton-ascend') == '3.2.2'; assert version('transformers') == '5.24.1'" && \
     python -m pip freeze > /app/a2-image-requirements.txt && \
     sha256sum /app/torch_npu-*.whl /app/triton-*.whl /app/triton_ascend-*.whl /app/flash_linear_attention_npu_a2-*.whl > /app/a2-ci-wheels.sha256
 

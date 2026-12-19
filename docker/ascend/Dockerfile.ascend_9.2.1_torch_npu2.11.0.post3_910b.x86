@@ -91,7 +91,7 @@ RUN pip install "pyarrow==21.0.0" "pandas==2.3.2"
 # local validation can use these wheels after creating a project environment.
 # Discard stale copies inherited from a base image or the build context.
 RUN rm -f /app/torch_npu-*.whl /app/triton-*.whl /app/triton_ascend-*.whl /app/flash_linear_attention_npu-*.whl /app/flash_linear_attention_npu_a2-*.whl /app/flash_linear_attention_npu_a3-*.whl /app/flash_linear_attention_npu_a5-*.whl && \
-    python -m pip download --no-deps --only-binary=:all: --dest /app --index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/ "torch-npu==2.10.0.post7" && \
+    python -m pip download --no-deps --only-binary=:all: --dest /app --index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/ "torch-npu==2.11.0.post3" && \
     python -m pip install --no-deps --force-reinstall /app/torch_npu-*.whl && \
     python -m pip install pybind11 wheel ninja
 
@@ -128,10 +128,10 @@ RUN git clone https://github.com/flashserve/flash-linear-attention-npu /tmp/fla-
     cp scripts/check_packaged_wheel_api.py /app/check_packaged_wheel_api.py && \
     cd / && rm -rf /tmp/fla-npu
 
-# The npu extra installs the x86_64 TorchCodec 0.10.0 wheel.
+# The npu extra installs the x86_64 TorchCodec 0.12.0+cpu wheel.
 
 # Record the actual resolved Python packages alongside the retained artifacts.
-RUN python -c "from importlib.metadata import version; assert version('torch').split('+')[0] == '2.10.0'; assert version('torch-npu') == '2.10.0.post7'; assert version('triton') == '3.2.0'; assert version('triton-ascend') == '3.2.2'; assert version('transformers') == '5.24.1'" && \
+RUN python -c "from importlib.metadata import version; assert version('torch').split('+')[0] == '2.11.0'; assert version('torch-npu') == '2.11.0.post3'; assert version('triton') == '3.2.0'; assert version('triton-ascend') == '3.2.2'; assert version('transformers') == '5.24.1'" && \
     python -m pip freeze > /app/a2-image-requirements.txt && \
     sha256sum /app/torch_npu-*.whl /app/triton-*.whl /app/triton_ascend-*.whl /app/flash_linear_attention_npu_a2-*.whl > /app/a2-ci-wheels.sha256
 
