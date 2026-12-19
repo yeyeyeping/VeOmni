@@ -99,7 +99,7 @@ register_op(
     "gated_mlp",
     "standard",
     "torchao",
-    description="Ascend 950 TorchAO MXFP8 or HiFloat8 gated MLP with optional activation clamping",
+    description="Ascend 950 TorchAO FP8, MXFP8 or HiFloat8 gated MLP with optional activation clamping",
     wrapper=standard_torchao.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("torchao", "torchao_ascend"),

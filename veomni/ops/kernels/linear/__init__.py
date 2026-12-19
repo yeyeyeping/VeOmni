@@ -92,7 +92,7 @@ register_op(
     "linear",
     "standard",
     "torchao",
-    description="Ascend 950 TorchAO MXFP8 or HiFloat8 dense projection",
+    description="Ascend 950 TorchAO FP8, MXFP8 or HiFloat8 dense projection",
     wrapper=standard_torchao.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("torchao", "torchao_ascend"),

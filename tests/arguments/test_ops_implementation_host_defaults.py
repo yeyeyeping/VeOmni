@@ -119,7 +119,7 @@ def test_host_fields_default_to_none():
 
 
 @pytest.mark.parametrize("op", ["linear", "gated_mlp"])
-@pytest.mark.parametrize("dtype", ["mxfp8", "hifp8"])
+@pytest.mark.parametrize("dtype", ["fp8", "mxfp8", "hifp8"])
 def test_npu_torchao_uses_the_shared_projection_wrapper(monkeypatch, op, dtype):
     field = f"{op}_implementation"
     _set_host(monkeypatch, "gpu")

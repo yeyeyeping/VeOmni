@@ -22,8 +22,7 @@ to FP32):
 
 * ``"fp8"``: torchao dynamic float8 GEMMs (``tensorwise``, ``rowwise``, or
   ``rowwise_with_gw_hp`` via ``recipe``). Defaults to ``emulated=False`` (native
-  ``aten::_scaled_mm`` on NVIDIA SM89+); ``emulated=True`` runs torchao's
-  emulated float8 path.
+  ``aten::_scaled_mm`` on NVIDIA SM89+ or Ascend 950). Emulation is CPU/CUDA only.
 * ``"mxfp8"``: block-scaled E4M3 GEMMs with 32 values per E8M0 scale. Defaults
   to native execution on NVIDIA SM100+ or Ascend 950. Emulation is CPU/CUDA only.
 * ``"hifp8"``: per-tensor HiFloat8 GEMMs on Ascend 950.
@@ -42,6 +41,7 @@ from ....activation import apply_activation
 from ....torchao import (
     DEFAULT_FLOAT8_RECIPE,
     MXFP8_BLOCK_SIZE,
+    SUPPORTED_DTYPES,
     _mxfp8_model_projection,
     _resolve_emulated,
     torchao_all_gather_spec,
@@ -50,12 +50,7 @@ from ....torchao import (
     torchao_hifp8_linear,
     validate_float8_recipe,
 )
-from ....torchao import FP4_SUPPORTED_DTYPES as _FP4_DTYPES
 from . import eager as _eager
-
-
-#: Formats this row serves via its ``dtype`` argument.
-SUPPORTED_DTYPES: tuple[str, ...] = ("fp8", "mxfp8", "hifp8", *_FP4_DTYPES)
 
 
 def wrapper(
@@ -82,10 +77,6 @@ def wrapper(
     """
     from .._module import render
 
-    if dtype not in SUPPORTED_DTYPES:
-        raise ValueError(
-            f"gated_mlp_implementation='torchao' cannot run with dtype={dtype!r}; supported dtypes: {SUPPORTED_DTYPES}."
-        )
     if clamp_dtype not in _eager.CLAMP_DTYPES:
         raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
     use_emulated = _resolve_emulated("gated_mlp", x, dtype, emulated)
@@ -123,13 +114,6 @@ def wrapper(
         if hidden.dtype != gate.dtype:
             hidden = hidden.to(dtype=gate.dtype)
         return project(hidden, down_w, _eager.optional_bias(down_b))
-
-    if not use_emulated:
-        raise NotImplementedError(
-            f"gated_mlp_implementation='torchao' with dtype={dtype!r} and emulated=False is not implemented yet: "
-            "the native FP4 path needs Blackwell SM100+ dispatch. Drop emulated=False (or set emulated=True) "
-            "to train against the emulated QAT numerics, which needs no special hardware."
-        )
 
     gate_w, gate_b, up_w, up_b, down_w, down_b = render(mlp, impl="torchao", activation=activation).weights
     quantize = torchao_fake_quant(dtype)

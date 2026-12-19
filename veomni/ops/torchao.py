@@ -19,8 +19,8 @@ Covers the formats exposed by the ``torchao`` op row:
 * **Dynamic FP8** (``torchao_fp8_linear``): drives torchao's functional
   ``matmul_with_hp_or_float8_args`` directly from plain ``nn.Linear`` weights
   without module swapping, supporting ``tensorwise``, ``rowwise``, and
-  ``rowwise_with_gw_hp`` scaling in native ``aten::_scaled_mm`` (SM89+) or
-  emulated mode.
+  ``rowwise_with_gw_hp`` scaling in native ``aten::_scaled_mm`` (SM89+ or
+  Ascend 950) or emulated mode on CPU/CUDA.
 * **Block-scaled MXFP8** (``torchao_mxfp8_linear``): forward and backward
   GEMMs with E4M3 values and one E8M0 scale per 32 elements, native on
   SM100+ and Ascend 950, or emulated on CPU/CUDA.
@@ -47,6 +47,7 @@ from torch import Tensor
 from torch.distributed.tensor import DTensor
 
 from ..utils import device
+from .platform import GpuKernelRequirement, NpuKernelRequirement
 
 
 __all__ = [
@@ -56,6 +57,8 @@ __all__ = [
     "MXFP4_BLOCK_SIZE",
     "MXFP8_BLOCK_SIZE",
     "NVFP4_BLOCK_SIZE",
+    "SUPPORTED_DTYPES",
+    "SUPPORTED_DTYPES_BY_DEVICE",
     "TORCHAO_REQUIRED_VERSION",
     "default_emulated",
     "nvfp4_fake_quant",
@@ -78,6 +81,17 @@ MXFP4_BLOCK_SIZE = 32
 FP4_SUPPORTED_DTYPES: tuple[str, ...] = ("nvfp4", "mxfp4")
 _FP4_BLOCK_SIZES = {"nvfp4": NVFP4_BLOCK_SIZE, "mxfp4": MXFP4_BLOCK_SIZE}
 
+# CPU exercises the GPU formats through emulation. Native kernels check the
+# accelerator model separately, using the device of the actual operands.
+_GPU_DTYPES = ("fp8", "mxfp8", *FP4_SUPPORTED_DTYPES)
+_NPU_DTYPES = ("fp8", "mxfp8", "hifp8")
+SUPPORTED_DTYPES_BY_DEVICE = {
+    GpuKernelRequirement.device: _GPU_DTYPES,
+    NpuKernelRequirement.device: _NPU_DTYPES,
+    "cpu": _GPU_DTYPES,
+}
+SUPPORTED_DTYPES = tuple(dict.fromkeys((*_GPU_DTYPES, *_NPU_DTYPES)))
+
 
 def default_emulated(dtype: str) -> bool:
     """Use native GEMMs for FP8 formats and emulation for NVFP4 and MXFP4."""
@@ -86,11 +100,13 @@ def default_emulated(dtype: str) -> bool:
 
 def _validate_torchao_device(device_type: str, dtype: str, emulated: bool) -> None:
     """Enforce the same format selection at training setup and direct op calls."""
-    if device_type == "npu":
-        if dtype not in ("mxfp8", "hifp8") or emulated:
-            raise ValueError("Ascend torchao requires dtype='mxfp8' or 'hifp8' with emulated=False.")
-    elif dtype == "hifp8":
-        raise ValueError("torchao dtype='hifp8' requires an Ascend 950 NPU.")
+    supported = SUPPORTED_DTYPES_BY_DEVICE.get(device_type, ())
+    if dtype not in supported:
+        raise ValueError(f"torchao cannot run dtype={dtype!r} on {device_type}. Supported dtypes: {supported}.")
+    if device_type == "npu" and emulated:
+        raise ValueError(f"Ascend torchao requires emulated=False for dtype={dtype!r}.")
+    if dtype in FP4_SUPPORTED_DTYPES and not emulated:
+        raise NotImplementedError(f"torchao native FP4 is not implemented for dtype={dtype!r}. Use emulated=True.")
 
 
 def _resolve_emulated(op: str, x: Tensor, dtype: str, emulated: bool | None) -> bool:
@@ -212,8 +228,8 @@ def torchao_fp8_linear(
         recipe: Dynamic scaling recipe: ``"tensorwise"``, ``"rowwise"``, or
             ``"rowwise_with_gw_hp"``.
         emulated: When ``False`` (default), dispatch native ``aten::_scaled_mm``
-            on NVIDIA CUDA SM89+. When ``True``, run torchao's emulated float8
-            math (no SM89+ hardware required).
+            on NVIDIA CUDA SM89+ or Ascend 950. When ``True``, run torchao's
+            emulated float8 math on CPU/CUDA.
 
     Returns:
         Output tensor of shape ``[*x.shape[:-1], out_features]``.
@@ -230,7 +246,13 @@ def torchao_fp8_linear(
             f"torchao float8 linear requires in_features ({weight.shape[1]}) and "
             f"out_features ({weight.shape[0]}) divisible by 16."
         )
-    if not emulated:
+    if x.device != weight.device:
+        raise ValueError("torchao float8 linear expects input and weight on the same device.")
+    if emulated:
+        _validate_torchao_device(x.device.type, "fp8", emulated)
+    elif weight.device.type == "npu":
+        _require_ascend_runtime(weight.device)
+    else:
         _require_fp8_device(weight.device)
 
     config, linear_mm_config = _float8_linear_configs(recipe, emulated)
@@ -266,7 +288,7 @@ _CHECKED_ASCEND_DEVICES: set[torch.device] = set()
 
 @torch._dynamo.assume_constant_result
 def _require_ascend_runtime(target: torch.device) -> None:
-    """Install TorchAO dispatchers before the first MXTensor or HiFloat8 call."""
+    """Install TorchAO dispatchers before the first native Ascend projection."""
     if target.type != "npu":
         raise ValueError("Ascend TorchAO projections require an Ascend 950 NPU.")
     if target in _CHECKED_ASCEND_DEVICES:
@@ -399,8 +421,8 @@ def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, 
     """
     if type(emulated) is not bool:
         raise ValueError(f"MXFP8 emulated flag must be a bool, got {emulated!r}.")
-    if emulated and x.device.type == "npu":
-        raise ValueError("Ascend MXFP8 requires emulated=False.")
+    if emulated:
+        _validate_torchao_device(x.device.type, "mxfp8", emulated)
     if isinstance(x, DTensor) or isinstance(weight, DTensor) or isinstance(bias, DTensor):
         raise TypeError("torchao MXFP8 linear expects local tensor operands.")
     if weight.ndim != 2 or any(size == 0 or size % MXFP8_BLOCK_SIZE for size in weight.shape):

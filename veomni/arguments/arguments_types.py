@@ -1833,7 +1833,7 @@ class OpsImplementationConfig:
             "'torchao' (dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4', needs the "
             "'torchao' package) | 'deepgemm' (native FP8 GEMM forward/dgrad/wgrad, dtype='fp8', "
             "SiLU only, SM90/SM100) | 'eager'. "
-            "Ascend 950 supports 'torchao' with native 'mxfp8' or 'hifp8' on standard MLPs. "
+            "Ascend 950 supports 'torchao' with native 'fp8', 'mxfp8' or 'hifp8' on standard MLPs. "
             "Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
         },
     )
@@ -1845,7 +1845,7 @@ class OpsImplementationConfig:
             "'torchao' (FP8 or MXFP8 GEMMs, or FP4 fake quantization, 'standard' variant only, needs the "
             "'torchao' package, dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4') | 'deepgemm' (native FP8 GEMM "
             "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'eager' (calls the projection module). "
-            "Ascend 950 supports 'torchao' with native 'mxfp8' or 'hifp8' on standard projections. "
+            "Ascend 950 supports 'torchao' with native 'fp8', 'mxfp8' or 'hifp8' on standard projections. "
             "Unset: 'eager'. Selected independently of gated_mlp_implementation: a model that owns its "
             "own projections reads this field, a model that runs the fused gated-MLP row reads that one."
         },

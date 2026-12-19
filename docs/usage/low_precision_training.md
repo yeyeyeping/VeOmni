@@ -6,7 +6,7 @@ module-swapping patch:
 
 | Field | Low-precision rows | Supported `dtype` | Execution | Hardware / Extra |
 | --- | --- | --- | --- | --- |
-| `linear_implementation` / `gated_mlp_implementation` | `torchao` (`standard` only) | `mxfp8` / `hifp8` | Native block-scaled MXFP8 or per-tensor HiFloat8 | Ascend 950, `--extra npu_torchao` and `torchao-ascend` |
+| `linear_implementation` / `gated_mlp_implementation` | `torchao` (`standard` only) | `fp8` / `mxfp8` / `hifp8` | Native dynamic FP8, block-scaled MXFP8 or per-tensor HiFloat8 | Ascend 950, `--extra npu_torchao` and `torchao-ascend` |
 | `linear_implementation` | `torchao` (`standard` only) | `fp8` / `mxfp8` (`emulated: false`), `nvfp4` / `mxfp4` (`emulated: true`) | Dynamic FP8, block-scaled MXFP8, or FP4 fake-quant | `--extra float8` (`torchao==0.18.0`); SM89+ for native FP8, SM100+ for native MXFP8, CPU / SM80+ for emulated |
 | `linear_implementation` | `qat` (`standard`, `grouped`) | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, or AMD gfx942/gfx950 with `triton` |
 | `linear_implementation` | `deepgemm` (`standard`, `grouped`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad) | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
@@ -103,13 +103,13 @@ model:
 
 ### Requirements
 
-- **Hardware**: Native (`emulated: false`) requires NVIDIA CUDA SM89+ (Ada, Hopper, Blackwell). Emulated (`emulated: true`) runs on CPU or CUDA SM80+.
+- Native FP8 runs on NVIDIA CUDA SM89+ or Ascend 950 with `torchao-ascend`. Emulated FP8 (`emulated: true`) runs on CPU or CUDA SM80+.
 - **Shapes**: Plain `nn.Linear` projections with `in_features` and `out_features` divisible by 16.
 - **Implementation**: [`veomni/ops/torchao.py`](../../veomni/ops/torchao.py), invoked by [`veomni/ops/kernels/linear/standard/torchao.py`](../../veomni/ops/kernels/linear/standard/torchao.py) and [`veomni/ops/kernels/gated_mlp/standard/torchao.py`](../../veomni/ops/kernels/gated_mlp/standard/torchao.py).
 
 ### Tensorwise FP8 parameter AllGather
 
-Set `recipe: tensorwise` (the default for `dtype: fp8`) on the torchao
+On NVIDIA GPUs, set `recipe: tensorwise` (the default for `dtype: fp8`) on the torchao
 projections above and add `low_precision_all_gather: [fp8]` under
 `model.accelerator.fsdp_config`. The `auto` mode also selects these weights.
 With an empty list, FSDP2 keeps ordinary mixed-precision AllGather.
@@ -243,10 +243,14 @@ covered by these tables.
 
 ## Ascend 950 projections
 
-Choose `mxfp8` or `hifp8` independently for each standard projection family.
-The example uses the same MXFP8 implementation as GPU for attention and
-Ascend HiFloat8 for all three MLP projections. Both families default to
-`eager` when omitted on NPU.
+Choose `fp8`, `mxfp8` or `hifp8` independently for each standard projection
+family. Both families default to `eager` when omitted on NPU. When selecting
+`torchao`, set `dtype` explicitly. The default `nvfp4` is unavailable on NPU.
+
+The three [FP8 recipes](#float8-recipes) are shared with GPU. For example,
+use `kwargs: {dtype: fp8, recipe: rowwise_with_gw_hp}` to compute weight
+gradients in high precision. Omitting `recipe` selects `tensorwise` for FP8.
+The example below uses MXFP8 for attention and HiFloat8 for all three MLP projections.
 
 ```yaml
 model:

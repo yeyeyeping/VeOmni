@@ -15,6 +15,7 @@
 """Ascend support in the shared TorchAO linear and gated MLP rows."""
 
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -44,8 +45,11 @@ def test_ascend_runtime_checks_the_tensor_device_before_activation(monkeypatch):
     monkeypatch.setattr(ops, "_CHECKED_ASCEND_DEVICES", set())
     monkeypatch.setattr(ops, "_require_torchao_version", lambda: None)
     monkeypatch.setitem(sys.modules, "torchao_ascend", plugin)
+    operand = SimpleNamespace(device=target, ndim=2, shape=(32, 32))
+    with pytest.raises(ValueError, match="emulated=False"):
+        ops.torchao_fp8_linear(operand, operand, emulated=True)
     with pytest.raises(RuntimeError, match="Ascend 950"):
-        ops._require_mxfp8_runtime(target)
+        ops.torchao_fp8_linear(operand, operand)
     plugin.activate.assert_not_called()
     ops._require_mxfp8_runtime(target)
     ops._require_ascend_runtime(target)
@@ -54,8 +58,16 @@ def test_ascend_runtime_checks_the_tensor_device_before_activation(monkeypatch):
 
 
 @pytest.mark.parametrize("wrapper", [linear.wrapper, gated.wrapper])
+@pytest.mark.parametrize("device_type,invalid", [("cuda", "hifp8"), ("npu", "nvfp4"), ("npu", "mxfp4")])
+def test_projection_checks_tensor_device(wrapper, device_type, invalid):
+    x = SimpleNamespace(device=SimpleNamespace(type=device_type))
+    with pytest.raises(ValueError, match=f"dtype='{invalid}' on {device_type}"):
+        wrapper(None, x, dtype=invalid)
+
+
+@pytest.mark.parametrize("wrapper", [linear.wrapper, gated.wrapper])
 def test_hifp8_rejects_other_devices_and_incompatible_options(wrapper):
-    with pytest.raises(ValueError, match="Ascend 950"):
+    with pytest.raises(ValueError, match="on cpu"):
         wrapper(None, torch.empty(0), dtype="hifp8")
     x = SimpleNamespace(device=SimpleNamespace(type="npu"))
     for key, value in (("block_size", 32), ("recipe", "tensorwise"), ("emulated", True)):
@@ -122,8 +134,11 @@ def test_hifp8_forward_backward_and_recipe(monkeypatch):
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.parametrize("dtype", ["mxfp8", "hifp8"])
-def test_native_ascend_projections(dtype):
+@pytest.mark.parametrize(
+    "dtype,recipe",
+    [("fp8", "tensorwise"), ("fp8", "rowwise"), ("fp8", "rowwise_with_gw_hp"), ("mxfp8", None), ("hifp8", None)],
+)
+def test_native_ascend_projections(dtype, recipe):
     if not device.IS_NPU_AVAILABLE or not is_package_available("torchao_ascend"):
         pytest.skip("Requires torchao-ascend on an NPU.")
     if not device.get_device_name().startswith(("Ascend950", "Ascend910_95")):
@@ -131,7 +146,17 @@ def test_native_ascend_projections(dtype):
     import torchao_ascend
 
     torchao_ascend.activate()
-    if dtype == "hifp8":
+    kwargs = {"dtype": dtype}
+    if dtype == "fp8":
+        from torchao.float8.config import Float8LinearConfig
+        from torchao.float8.float8_linear import Float8Linear
+
+        kwargs["recipe"] = recipe
+        config = replace(Float8LinearConfig.from_recipe_name(recipe), pad_inner_dim=True)
+
+        def project(x, mod):
+            return Float8Linear.from_float(mod, config)(x)
+    elif dtype == "hifp8":
         from torchao.hifloat8 import HiFloat8LinearConfig, hifloat8_linear
 
         config = HiFloat8LinearConfig(input_dst_type_max=15.0, weight_dst_type_max=15.0, grad_dst_type_max=224.0)
@@ -143,7 +168,7 @@ def test_native_ascend_projections(dtype):
         def project(x, mod):
             return ops.torchao_mxfp8_linear(x, mod.weight, mod.bias)
 
-    selection = OpsSelection(name="torchao", kwargs={"dtype": dtype})
+    selection = OpsSelection(name="torchao", kwargs=kwargs)
     _check_projections(
         _mlp("npu"),
         torch.randn(3, 32, dtype=torch.bfloat16, device="npu", requires_grad=True),

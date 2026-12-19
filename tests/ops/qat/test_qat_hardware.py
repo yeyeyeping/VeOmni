@@ -60,12 +60,30 @@ def _device(monkeypatch, *, cuda: bool, capability: int, hip: str | None = None)
 def test_npu_torchao_format_selection(monkeypatch, field):
     monkeypatch.setattr("veomni.utils.device.get_device_type", lambda: "npu")
     monkeypatch.setattr("veomni.utils.device.get_gpu_compute_capability", lambda: pytest.fail("CUDA queried on NPU"))
-    for dtype in ("mxfp8", "hifp8"):
+    for dtype in ("fp8", "mxfp8", "hifp8"):
         selection = OpsSelection(name="torchao", kwargs={"dtype": dtype})
         reject_qat_without_native_bf16(_model(**{field: selection}))
-    for kwargs in ({}, {"dtype": "fp8"}, {"dtype": "mxfp4"}, {"dtype": "mxfp8", "emulated": True}):
-        with pytest.raises(ValueError, match="Ascend torchao"):
+        with pytest.raises(ValueError, match="emulated=False"):
+            emulated = OpsSelection(name="torchao", kwargs={"dtype": dtype, "emulated": True})
+            reject_qat_without_native_bf16(_model(**{field: emulated}))
+    for kwargs in ({}, {"dtype": "nvfp4"}, {"dtype": "mxfp4"}, {"dtype": "unknown"}):
+        with pytest.raises(ValueError, match="on npu"):
             reject_qat_without_native_bf16(_model(**{field: OpsSelection(name="torchao", kwargs=kwargs)}))
+
+
+@pytest.mark.parametrize("field", ["linear_implementation", "gated_mlp_implementation"])
+def test_gpu_torchao_format_selection(monkeypatch, field):
+    _device(monkeypatch, cuda=True, capability=100)
+    for dtype in ("fp8", "mxfp8", "nvfp4", "mxfp4"):
+        selection = OpsSelection(name="torchao", kwargs={"dtype": dtype})
+        reject_qat_without_native_bf16(_model(**{field: selection}))
+    for dtype in ("hifp8", "unknown"):
+        selection = OpsSelection(name="torchao", kwargs={"dtype": dtype})
+        with pytest.raises(ValueError, match="on cuda"):
+            reject_qat_without_native_bf16(_model(**{field: selection}))
+    native_fp4 = OpsSelection(name="torchao", kwargs={"dtype": "nvfp4", "emulated": False})
+    with pytest.raises(NotImplementedError, match="native FP4"):
+        reject_qat_without_native_bf16(_model(**{field: native_fp4}))
 
 
 def test_leaves_a_model_without_torchao_rows_alone(monkeypatch):

@@ -4,7 +4,7 @@ VeOmni supports training and inference on **Atlas A2**, **Atlas A3**, and **Asce
 
 ## Installation
 
-For **MXFP8 and HiFloat8 projections on Ascend 950**, follow the
+For **FP8, MXFP8 and HiFloat8 projections on Ascend 950**, follow the
 [TorchAO installation instructions](../usage/low_precision_training.md#install).
 The dedicated `npu_torchao` extra uses PyTorch 2.11 on both x86_64 and aarch64.
 The commands below install the standard PyTorch 2.10 environment.

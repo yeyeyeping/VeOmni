@@ -138,7 +138,7 @@ def reject_qat_without_native_bf16(model: nn.Module) -> None:
     """Refuse unsupported hardware for selected torchao low-precision rows.
 
     * Native FP8 (``dtype="fp8"``, ``emulated=False``) requires NVIDIA CUDA SM89+
-      (Ada, Hopper, Blackwell; ROCm is unsupported).
+      or Ascend 950. ROCm is unsupported.
     * Native MXFP8 requires NVIDIA CUDA SM100+ or Ascend 950. HiFloat8 requires Ascend 950.
     * Emulated FP4/FP8 rows require a CUDA device with native BF16 support
       (SM80 or newer) during distributed training.

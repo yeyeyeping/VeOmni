@@ -18,8 +18,7 @@
 
 * ``"fp8"``: torchao dynamic float8 GEMMs (``tensorwise``, ``rowwise``, or
   ``rowwise_with_gw_hp`` via ``recipe``). Defaults to ``emulated=False`` (native
-  ``aten::_scaled_mm`` on NVIDIA SM89+); ``emulated=True`` runs torchao's
-  emulated float8 path without SM89+ hardware.
+  ``aten::_scaled_mm`` on NVIDIA SM89+ or Ascend 950). Emulation is CPU/CUDA only.
 * ``"mxfp8"``: block-scaled E4M3 GEMMs with 32 values per E8M0 scale. Defaults
   to native execution on NVIDIA SM100+ or Ascend 950. Emulation is CPU/CUDA only.
 * ``"hifp8"``: per-tensor HiFloat8 GEMMs on Ascend 950.
@@ -35,6 +34,7 @@ from torch import Tensor, nn
 from ....torchao import (
     DEFAULT_FLOAT8_RECIPE,
     MXFP8_BLOCK_SIZE,
+    SUPPORTED_DTYPES,
     _mxfp8_model_projection,
     _resolve_emulated,
     torchao_all_gather_spec,
@@ -43,12 +43,7 @@ from ....torchao import (
     torchao_hifp8_linear,
     validate_float8_recipe,
 )
-from ....torchao import FP4_SUPPORTED_DTYPES as _FP4_DTYPES
 from .._module import resolve_projection
-
-
-#: Formats this row serves via its ``dtype`` argument.
-SUPPORTED_DTYPES: tuple[str, ...] = ("fp8", "mxfp8", "hifp8", *_FP4_DTYPES)
 
 
 def wrapper(
@@ -68,10 +63,6 @@ def wrapper(
     ``"mxfp4"`` (32-wide groups, E8M0 power-of-two scale).
     FP8 formats default to native GEMMs. FP4 layouts default to emulated QAT.
     """
-    if dtype not in SUPPORTED_DTYPES:
-        raise ValueError(
-            f"linear_implementation='torchao' cannot run with dtype={dtype!r}; supported dtypes: {SUPPORTED_DTYPES}."
-        )
     use_emulated = _resolve_emulated("linear", x, dtype, emulated)
 
     if dtype == "fp8":
@@ -94,8 +85,6 @@ def wrapper(
         raise ValueError("HiFloat8 uses per-tensor scaling and does not accept block_size.")
     if dtype == "mxfp8" and block_size not in (None, MXFP8_BLOCK_SIZE):
         raise ValueError(f"linear_implementation='torchao' with dtype='mxfp8' requires block_size={MXFP8_BLOCK_SIZE}.")
-    if dtype in _FP4_DTYPES and not use_emulated:
-        return _native_fp4(dtype)
     weight, shortcut = resolve_projection("torchao", linear, x)
     assert shortcut is None
     bias = getattr(linear, "bias", None)
@@ -105,15 +94,6 @@ def wrapper(
         return torchao_hifp8_linear(x, weight, bias)
     quantize = torchao_fake_quant(dtype)
     return F.linear(quantize(x, block_size), quantize(weight, block_size), bias)
-
-
-def _native_fp4(dtype: str) -> Tensor:
-    """Refuse unimplemented native FP4 GEMM rather than silently falling back to emulation."""
-    raise NotImplementedError(
-        f"linear_implementation='torchao' with dtype={dtype!r} and emulated=False is not implemented yet: "
-        "the native FP4 path needs Blackwell SM100+ dispatch. Drop emulated=False (or set emulated=True) "
-        "to train against the emulated QAT numerics, which needs no special hardware."
-    )
 
 
 def _linear_child_names(path: str, attr: str) -> tuple[str, ...]:
