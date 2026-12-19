@@ -19,7 +19,8 @@
 from __future__ import annotations
 
 from enum import Enum
-from functools import lru_cache, partial
+from functools import partial
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -161,10 +162,43 @@ def _check_projection(
         raise ValueError("torchao_ascend MX projection dimensions must be divisible by 32.")
 
 
-@lru_cache(None)
-def _mx_grouped_config(quant_format: str):
-    # Functional GMM uses local weights and never invokes the FSDP conversion handler.
-    return _load_backend().mxfp8.MXFP8LinearConfig(quant_format=quant_format)
+class _MXGroupedConfig(NamedTuple):
+    """Read-only subset of the backend config consumed by mx_quant_group_gemm."""
+
+    quant_format: str
+    inputs: torch.dtype
+    weight: torch.dtype | int
+    grads: torch.dtype
+
+    def get_key_dtype(self, key: str) -> torch.dtype | int:
+        """Return the resolved input, weight or gradient dtype for the backend GMM."""
+        return getattr(self, key)
+
+
+_PROJECTION_CONFIGS: dict[tuple[str, bool], object] = {}
+
+
+@torch._dynamo.assume_constant_result
+def _projection_config(precision: str, *, grouped: bool):
+    """Resolve fixed recipe metadata once, outside the compiled projection."""
+    key = (precision, grouped)
+    if key in _PROJECTION_CONFIGS:
+        return _PROJECTION_CONFIGS[key]
+
+    backend = _load_backend()
+    if precision == "HIF8":
+        hif8 = backend.hifloat8
+        config_cls = hif8.HiFloat8GMMConfig if grouped else hif8.HiFloat8LinearConfig
+        config = config_cls(input_dst_type_max=15.0, weight_dst_type_max=15.0, grad_dst_type_max=224.0)
+    else:
+        # Resolve the backend's FP8Format enums before tracing. Functional GMM
+        # needs only these dtypes and the format, never mutable FSDP settings.
+        mx = backend.mxfp8.MXFP8LinearConfig(quant_format=precision)
+        config = _MXGroupedConfig(
+            precision, mx.get_key_dtype("inputs"), mx.get_key_dtype("weight"), mx.get_key_dtype("grads")
+        )
+    _PROJECTION_CONFIGS[key] = config
+    return config
 
 
 def _load_mx_grouped_mm():
@@ -226,16 +260,10 @@ def _fake_quant_weight(weight: torch.Tensor, weight_dtype: str) -> torch.Tensor:
     return rounded
 
 
-@lru_cache(None)
-def _hifloat8_config(*, grouped: bool = False):
-    hif8 = _load_backend().hifloat8
-    config = hif8.HiFloat8GMMConfig if grouped else hif8.HiFloat8LinearConfig
-    return config(input_dst_type_max=15.0, weight_dst_type_max=15.0, grad_dst_type_max=224.0)
-
-
 def _hifloat8_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
     """Use independent per-tensor ranges for the input, weight and output gradient."""
-    return _load_backend().hifloat8.hifloat8_linear(x, weight, bias, config=_hifloat8_config())
+    config = _projection_config("HIF8", grouped=False)
+    return _load_backend().hifloat8.hifloat8_linear(x, weight, bias, config=config)
 
 
 def _mx_quant_linear(
@@ -333,14 +361,15 @@ def _group_gemm(
         # matmul. Both recipes already performed the weight-only cast above.
         return torchao_ascend.mxfp8_qat.w8a16_grouped_matmul(x, quantized_weight.contiguous(), counts)
 
+    config = _projection_config(precision, grouped=True)
     if precision == "HIF8":
-        return torchao_ascend.hifloat8.hifloat8_gmm(x, weight, group_list, config=_hifloat8_config(grouped=True))
+        return torchao_ascend.hifloat8.hifloat8_gmm(x, weight, group_list, config=config)
 
     return torchao_ascend.mxfp8.mx_quant_group_gemm(
         x,
         weight.contiguous(),
         group_list,
-        _mx_grouped_config(precision),
+        config,
         # Upstream's forward-only branch skips the FP4 weight conversion on W4A8.
         grad_enabled=torch.is_grad_enabled() or precision == "W4A8",
         group_list_type=0,

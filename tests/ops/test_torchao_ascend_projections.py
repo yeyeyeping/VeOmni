@@ -115,7 +115,7 @@ def test_hifp8_per_tensor_linear(monkeypatch):
 
     hif8 = SimpleNamespace(HiFloat8LinearConfig=SimpleNamespace, hifloat8_linear=project)
     monkeypatch.setattr(torchao_ascend, "_load_backend", lambda: SimpleNamespace(hifloat8=hif8))
-    monkeypatch.setattr(torchao_ascend, "_hifloat8_config", torchao_ascend._hifloat8_config.__wrapped__)
+    monkeypatch.setattr(torchao_ascend, "_PROJECTION_CONFIGS", {})
     layer = torch.nn.Linear(64, 16, dtype=torch.bfloat16)
     x = torch.randn(2, 64, dtype=torch.bfloat16)
     for grad_dtype in (None, "hifp8"):
@@ -260,7 +260,7 @@ def test_grouped_hifloat8_ranges(monkeypatch):
     hif8 = SimpleNamespace(HiFloat8GMMConfig=SimpleNamespace, hifloat8_gmm=mm)
     monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
     monkeypatch.setattr(torchao_ascend, "_load_backend", lambda: SimpleNamespace(hifloat8=hif8))
-    monkeypatch.setattr(torchao_ascend, "_hifloat8_config", torchao_ascend._hifloat8_config.__wrapped__)
+    monkeypatch.setattr(torchao_ascend, "_PROJECTION_CONFIGS", {})
     result = torchao_ascend.grouped_projection("hifp8", "hifp8")(x, w, ends)
     torch.testing.assert_close(result, x @ w[1])
 
@@ -314,23 +314,74 @@ def test_mx_grouped_forward_only_dispatch(monkeypatch, weight_dtype, grad_dtype,
     w = x.new_empty(2, 64, 32).transpose(1, 2)
     ends = torch.tensor([0, 3])
     result = x.new_empty(3, 64)
+    dtypes = {
+        "inputs": torch.float8_e4m3fn,
+        "weight": torch.float4_e2m1fn_x2 if recipe == "W4A8" else torch.float8_e4m3fn,
+        "grads": torch.float8_e5m2 if recipe == "HYBRID" else torch.float8_e4m3fn,
+    }
 
     def mx_grouped(tokens, weights, group_list, config, *, grad_enabled, group_list_type):
         assert tokens is x and group_list is ends
         assert weights.is_contiguous() and weights.shape == w.shape
-        assert config == recipe
+        assert config.quant_format == recipe
+        assert {key: config.get_key_dtype(key) for key in dtypes} == dtypes
         assert grad_enabled is needs_dual_axis and group_list_type == 0
         return result
 
     def make_config(*, quant_format):
-        return quant_format
+        assert quant_format == recipe
+        return SimpleNamespace(get_key_dtype=dtypes.__getitem__)
 
     backend = SimpleNamespace(mxfp8=SimpleNamespace(mx_quant_group_gemm=mx_grouped, MXFP8LinearConfig=make_config))
     monkeypatch.setattr(torchao_ascend, "_load_backend", lambda: backend)
     monkeypatch.setattr(torchao_ascend, "_check_device", lambda device: None)
-    monkeypatch.setattr(torchao_ascend, "_mx_grouped_config", torchao_ascend._mx_grouped_config.__wrapped__)
+    monkeypatch.setattr(torchao_ascend, "_PROJECTION_CONFIGS", {})
     with torch.no_grad():
         assert torchao_ascend.grouped_projection(weight_dtype, "mxfp8", grad_dtype)(x, w, ends) is result
+
+
+@_cpu
+def test_projection_configs_are_isolated_and_compile_as_constants(monkeypatch):
+    builds = []
+
+    def mx_config(*, quant_format):
+        builds.append(quant_format)
+        dtypes = dict.fromkeys(("inputs", "weight", "grads"), torch.float8_e4m3fn)
+        if quant_format == "HYBRID":
+            dtypes["grads"] = torch.float8_e5m2
+        else:
+            dtypes["weight"] = 35  # Stand-in for the vendor FP4 dtype code.
+        return SimpleNamespace(get_key_dtype=dtypes.__getitem__)
+
+    def hi_config(kind, **ranges):
+        builds.append(kind)
+        return SimpleNamespace(kind=kind, **ranges)
+
+    backend = SimpleNamespace(
+        mxfp8=SimpleNamespace(MXFP8LinearConfig=mx_config),
+        hifloat8=SimpleNamespace(
+            HiFloat8LinearConfig=lambda **kw: hi_config("linear", **kw),
+            HiFloat8GMMConfig=lambda **kw: hi_config("grouped", **kw),
+        ),
+    )
+    monkeypatch.setattr(torchao_ascend, "_load_backend", lambda: backend)
+    monkeypatch.setattr(torchao_ascend, "_PROJECTION_CONFIGS", {})
+
+    def forward(x):
+        hybrid = torchao_ascend._projection_config("HYBRID", grouped=True)
+        w4a8 = torchao_ascend._projection_config("W4A8", grouped=True)
+        dense = torchao_ascend._projection_config("HIF8", grouped=False)
+        grouped = torchao_ascend._projection_config("HIF8", grouped=True)
+        assert hybrid.get_key_dtype("grads") == torch.float8_e5m2
+        assert w4a8.get_key_dtype("weight") == 35
+        assert dense.kind == "linear" and grouped.kind == "grouped"
+        return x * dense.input_dst_type_max + grouped.grad_dst_type_max
+
+    compiled = torch.compile(forward, backend="eager", fullgraph=True)
+    for fn in (compiled, forward, compiled):
+        x = torch.randn(2)
+        torch.testing.assert_close(fn(x), x * 15.0 + 224.0)
+    assert sorted(builds) == ["HYBRID", "W4A8", "grouped", "linear"]
 
 
 @_cpu
