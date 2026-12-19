@@ -17,6 +17,7 @@
 """Contract and accelerator checks for VeOmni's torchao_ascend quantized projections."""
 
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import pytest
 import torch
@@ -174,6 +175,31 @@ def test_w8a16_grouped_calls_backend_with_out_first_weights_and_counts(monkeypat
     torch.testing.assert_close(result, torch.cat((x[:2] @ w[0], x[2:] @ w[2])))
     result.sum().backward()
     torch.testing.assert_close(w.grad[1], torch.zeros_like(w[1]))
+
+
+@_cpu
+def test_ascend_device_check_caches_only_successful_devices(monkeypatch):
+    class Device(NamedTuple):
+        type: str
+        index: int
+
+    names = ["Ascend950", "Ascend910B"]
+    queries = []
+
+    def get_device_name(device):
+        queries.append(device.index)
+        return names[device.index]
+
+    monkeypatch.setattr(torchao_ascend, "_CHECKED_ASCEND_DEVICES", set())
+    monkeypatch.setattr(torch, "get_device_module", lambda _: SimpleNamespace(get_device_name=get_device_name))
+    torchao_ascend._check_device(Device("npu", 0))
+    torchao_ascend._check_device(Device("npu", 0))
+    with pytest.raises(RuntimeError, match="Ascend910B"):
+        torchao_ascend._check_device(Device("npu", 1))
+    names[1] = "Ascend910_95"
+    torchao_ascend._check_device(Device("npu", 1))
+    torchao_ascend._check_device(Device("npu", 1))
+    assert queries == [0, 1, 1]
 
 
 @_cpu

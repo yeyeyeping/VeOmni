@@ -113,13 +113,20 @@ def _resolve_precision(
     return operands
 
 
-@lru_cache(None)
+_CHECKED_ASCEND_DEVICES: set[torch.device] = set()
+
+
+@torch._dynamo.assume_constant_result
 def _check_device(device: torch.device) -> None:
+    """Check the Ascend model once per device outside the compiled graph."""
+    if device in _CHECKED_ASCEND_DEVICES:
+        return
     if device.type != "npu":
         raise RuntimeError("torchao_ascend requires an Ascend 950 NPU.")
     name = torch.get_device_module(device).get_device_name(device)
     if "Ascend910_95" not in name and "Ascend950" not in name:
         raise RuntimeError(f"torchao_ascend requires an Ascend 950 NPU, found {name!r}.")
+    _CHECKED_ASCEND_DEVICES.add(device)
 
 
 def _bf16(t: torch.Tensor, device: torch.device) -> torch.Tensor:
