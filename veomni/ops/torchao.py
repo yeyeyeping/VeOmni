@@ -58,7 +58,6 @@ __all__ = [
     "MXFP8_BLOCK_SIZE",
     "NVFP4_BLOCK_SIZE",
     "SUPPORTED_DTYPES",
-    "SUPPORTED_DTYPES_BY_DEVICE",
     "TORCHAO_REQUIRED_VERSION",
     "default_emulated",
     "nvfp4_fake_quant",
@@ -81,16 +80,8 @@ MXFP4_BLOCK_SIZE = 32
 FP4_SUPPORTED_DTYPES: tuple[str, ...] = ("nvfp4", "mxfp4")
 _FP4_BLOCK_SIZES = {"nvfp4": NVFP4_BLOCK_SIZE, "mxfp4": MXFP4_BLOCK_SIZE}
 
-# CPU exercises the GPU formats through emulation. Native kernels check the
-# accelerator model separately, using the device of the actual operands.
-_GPU_DTYPES = ("fp8", "mxfp8", *FP4_SUPPORTED_DTYPES)
-_NPU_DTYPES = ("fp8", "mxfp8", "hifp8")
-SUPPORTED_DTYPES_BY_DEVICE = {
-    GpuKernelRequirement.device: _GPU_DTYPES,
-    NpuKernelRequirement.device: _NPU_DTYPES,
-    "cpu": _GPU_DTYPES,
-}
-SUPPORTED_DTYPES = tuple(dict.fromkeys((*_GPU_DTYPES, *_NPU_DTYPES)))
+#: Formats shared by the standard linear and gated MLP wrappers.
+SUPPORTED_DTYPES = ("fp8", "mxfp8", "hifp8", *FP4_SUPPORTED_DTYPES)
 
 
 def default_emulated(dtype: str) -> bool:
@@ -100,11 +91,17 @@ def default_emulated(dtype: str) -> bool:
 
 def _validate_torchao_device(device_type: str, dtype: str, emulated: bool) -> None:
     """Enforce the same format selection at training setup and direct op calls."""
-    supported = SUPPORTED_DTYPES_BY_DEVICE.get(device_type, ())
-    if dtype not in supported:
-        raise ValueError(f"torchao cannot run dtype={dtype!r} on {device_type}. Supported dtypes: {supported}.")
-    if device_type == "npu" and emulated:
-        raise ValueError(f"Ascend torchao requires emulated=False for dtype={dtype!r}.")
+    if dtype not in SUPPORTED_DTYPES:
+        raise ValueError(f"Unknown torchao dtype={dtype!r} on {device_type}. Expected one of {SUPPORTED_DTYPES}.")
+    if device_type == NpuKernelRequirement.device:
+        if dtype in FP4_SUPPORTED_DTYPES:
+            raise ValueError(f"torchao cannot run dtype={dtype!r} on npu. FP4 emulation requires CPU or CUDA.")
+        if emulated:
+            raise ValueError(f"Ascend torchao requires emulated=False for dtype={dtype!r}.")
+    elif dtype == "hifp8":
+        raise ValueError(f"torchao cannot run dtype='hifp8' on {device_type}. HiFloat8 requires Ascend 950.")
+    elif device_type not in (GpuKernelRequirement.device, "cpu"):
+        raise ValueError(f"torchao cannot run on {device_type}.")
     if dtype in FP4_SUPPORTED_DTYPES and not emulated:
         raise NotImplementedError(f"torchao native FP4 is not implemented for dtype={dtype!r}. Use emulated=True.")
 
