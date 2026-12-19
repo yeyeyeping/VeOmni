@@ -118,6 +118,31 @@ def test_host_fields_default_to_none():
     assert {name: defaults[name] for name in _HOST_FIELDS} == dict.fromkeys(_HOST_FIELDS)
 
 
+@pytest.mark.parametrize("op", ["linear", "gated_mlp"])
+@pytest.mark.parametrize("dtype", ["mxfp8", "hifp8"])
+def test_npu_torchao_uses_the_shared_projection_wrapper(monkeypatch, op, dtype):
+    field = f"{op}_implementation"
+    _set_host(monkeypatch, "gpu")
+    gpu = VeomniOp(op, "standard", "torchao").entry
+    _set_host(monkeypatch, "npu")
+    config = OpsImplementationConfig(**{field: {"name": "torchao", "kwargs": {"dtype": dtype}}})
+    handle = VeomniOp(op, "standard", getattr(config, field))
+    assert handle.kwargs == {"dtype": dtype}
+    assert handle.entry.wrapper is gpu.wrapper
+    assert handle.entry.requires == ("torchao", "torchao_ascend")
+    assert handle.entry.all_gather is None
+
+
+@pytest.mark.parametrize("missing", ["torchao", "torchao_ascend"])
+def test_npu_torchao_requires_both_packages_only_when_selected(monkeypatch, missing):
+    _set_host(monkeypatch, "npu")
+    monkeypatch.setattr(registry_mod, "is_package_available", lambda name: name != missing)
+    for op in ("linear", "gated_mlp"):
+        assert VeomniOp(op, "standard").impl == "eager"
+        with pytest.raises(RuntimeError, match=missing):
+            VeomniOp(op, "standard", "torchao")
+
+
 @pytest.mark.parametrize("host", ["gpu", "npu", "mlu"])
 def test_unset_fields_resolve_to_the_host_default(host: str, monkeypatch: pytest.MonkeyPatch):
     _set_host(monkeypatch, host)
@@ -165,7 +190,7 @@ def test_explicit_npu_value_is_kept_on_npu(field_name: str, value: str, monkeypa
         ("cross_entropy_loss_implementation", "liger_kernel"),
         ("rms_norm_implementation", "liger_kernel"),
         ("gated_mlp_implementation", "liger_kernel"),
-        ("linear_implementation", "torchao"),
+        ("linear_implementation", "deepgemm"),
         ("kv_round_implementation", "triton"),
         ("rotary_pos_emb_implementation", "liger_kernel"),
         ("load_balancing_loss_implementation", "triton"),

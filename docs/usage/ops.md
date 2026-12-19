@@ -55,7 +55,7 @@ This setting is independent of the DSA indexer and attention implementations.
       kv_round_implementation: triton
   ```
 - **DeepGEMM FP8 MoE**: opt in with `moe_implementation: deepgemm` on NVIDIA SM90/SM100 (requires CUDA, SiLU activation, and one GPU per process; optional `fsdp_config.low_precision_all_gather: [fp8]` requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
-- **Low-precision (`torchao`)**: install `--extra float8` and see [Low-Precision Training](low_precision_training.md). Note that optional extras (`float8`, `magi`) are excluded from default CI.
+- For **low-precision projections (`torchao`)**, use `--extra gpu --extra float8` on NVIDIA or `--extra npu_torchao` with `torchao-ascend` on Ascend 950. See [Low-Precision Training](low_precision_training.md) for installation and supported formats. The optional extras `float8`, `npu_torchao` and `magi` are excluded from default CI.
 
 ## Attention Adapter Contract
 

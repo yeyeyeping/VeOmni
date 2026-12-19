@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Standard gated-MLP torchao implementation (FP8, MXFP8, NVFP4, MXFP4).
+"""Standard gated-MLP torchao implementation (FP8, MXFP8, HiFloat8, NVFP4, MXFP4).
 
 ``dtype`` selects the low-precision format for all three projections
 (``gate_proj``, ``up_proj``, ``down_proj``), while clamping and
@@ -25,7 +25,8 @@ to FP32):
   ``aten::_scaled_mm`` on NVIDIA SM89+); ``emulated=True`` runs torchao's
   emulated float8 path.
 * ``"mxfp8"``: block-scaled E4M3 GEMMs with 32 values per E8M0 scale. Defaults
-  to native execution on NVIDIA SM100+; set ``emulated=True`` for emulation.
+  to native execution on NVIDIA SM100+ or Ascend 950. Emulation is CPU/CUDA only.
+* ``"hifp8"``: per-tensor HiFloat8 GEMMs on Ascend 950.
 * ``"nvfp4"`` / ``"mxfp4"``: torchao FP4 fake-quantization (QAT). Defaults to
   ``emulated=True``; native FP4 (``emulated=False``) is not implemented yet.
 """
@@ -42,10 +43,11 @@ from ....torchao import (
     DEFAULT_FLOAT8_RECIPE,
     MXFP8_BLOCK_SIZE,
     _mxfp8_model_projection,
-    default_emulated,
+    _resolve_emulated,
     torchao_all_gather_spec,
     torchao_fake_quant,
     torchao_fp8_linear,
+    torchao_hifp8_linear,
     validate_float8_recipe,
 )
 from ....torchao import FP4_SUPPORTED_DTYPES as _FP4_DTYPES
@@ -53,16 +55,7 @@ from . import eager as _eager
 
 
 #: Formats this row serves via its ``dtype`` argument.
-SUPPORTED_DTYPES: tuple[str, ...] = ("fp8", "mxfp8", *_FP4_DTYPES)
-
-
-def _resolve_emulated(dtype: str, emulated: bool | None) -> bool:
-    """Apply the format default or validate an explicit emulation setting."""
-    if emulated is None:
-        return default_emulated(dtype)
-    if type(emulated) is not bool:
-        raise ValueError(f"gated_mlp_implementation='torchao': emulated must be a bool or None, got {emulated!r}.")
-    return emulated
+SUPPORTED_DTYPES: tuple[str, ...] = ("fp8", "mxfp8", "hifp8", *_FP4_DTYPES)
 
 
 def wrapper(
@@ -81,7 +74,7 @@ def wrapper(
 
     ``mlp`` is the model's MLP block; ``render`` reads the plain projection
     weights and refuses wrapped projections rather than silently running at full
-    precision. ``dtype`` picks ``"fp8"``, ``"mxfp8"``, ``"nvfp4"``, or ``"mxfp4"``.
+    precision. ``dtype`` picks ``"fp8"``, ``"mxfp8"``, ``"hifp8"``, ``"nvfp4"``, or ``"mxfp4"``.
 
     An active clamp defaults to the model dtype (``clamp_dtype='input'``); pass
     ``clamp_dtype='fp32'`` to widen the clamp to FP32 before casting back to
@@ -95,14 +88,14 @@ def wrapper(
         )
     if clamp_dtype not in _eager.CLAMP_DTYPES:
         raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
-    use_emulated = _resolve_emulated(dtype, emulated)
+    use_emulated = _resolve_emulated("gated_mlp", x, dtype, emulated)
 
     if dtype != "fp8" and recipe is not None:
         raise ValueError(
             f"gated_mlp_implementation='torchao' with dtype={dtype!r} does not accept recipe={recipe!r}; "
             "recipe is only valid for dtype='fp8'."
         )
-    if dtype in ("fp8", "mxfp8"):
+    if dtype in ("fp8", "mxfp8", "hifp8"):
         if dtype == "fp8":
             if block_size is not None:
                 raise ValueError(
@@ -111,6 +104,10 @@ def wrapper(
                 )
             resolved_recipe = DEFAULT_FLOAT8_RECIPE if recipe is None else validate_float8_recipe(recipe)
             project = partial(torchao_fp8_linear, recipe=resolved_recipe, emulated=use_emulated)
+        elif dtype == "hifp8":
+            if block_size is not None:
+                raise ValueError("HiFloat8 uses per-tensor scaling and does not accept block_size.")
+            project = torchao_hifp8_linear
         else:
             if block_size not in (None, MXFP8_BLOCK_SIZE):
                 raise ValueError(

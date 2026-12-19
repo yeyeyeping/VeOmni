@@ -139,7 +139,7 @@ def reject_qat_without_native_bf16(model: nn.Module) -> None:
 
     * Native FP8 (``dtype="fp8"``, ``emulated=False``) requires NVIDIA CUDA SM89+
       (Ada, Hopper, Blackwell; ROCm is unsupported).
-    * Native MXFP8 requires NVIDIA CUDA SM100+ for block-scaled GEMMs.
+    * Native MXFP8 requires NVIDIA CUDA SM100+ or Ascend 950. HiFloat8 requires Ascend 950.
     * Emulated FP4/FP8 rows require a CUDA device with native BF16 support
       (SM80 or newer) during distributed training.
 
@@ -149,7 +149,15 @@ def reject_qat_without_native_bf16(model: nn.Module) -> None:
     configs = _model_torchao_configs(model)
     if not configs:
         return
-    from ...utils.device import IS_CUDA_AVAILABLE, get_gpu_compute_capability
+    from ...utils.device import IS_CUDA_AVAILABLE, get_device_type, get_gpu_compute_capability
+    from ..torchao import _validate_torchao_device
+
+    device_type = get_device_type()
+    for dtype, emulated in set(configs):
+        _validate_torchao_device(device_type, dtype, emulated)
+    if device_type == "npu":
+        # The projection checks the actual tensor's NPU and activates the extension.
+        return
 
     cc = get_gpu_compute_capability()
     if ("mxfp8", False) in configs and (torch.version.hip is not None or cc < NVIDIA_SM100_PLUS.min_cc):

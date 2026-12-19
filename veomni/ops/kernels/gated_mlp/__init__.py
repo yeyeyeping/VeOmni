@@ -26,7 +26,7 @@ can read the projection weights or has to run the projection modules. See
 ``._module`` for that decision and why it belongs to the row.
 """
 
-from ...platform import GpuKernelRequirement, MluKernelRequirement, NvidiaGpuPlatform
+from ...platform import GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement, NvidiaGpuPlatform
 from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .geglu import eager as geglu_eager
@@ -93,6 +93,16 @@ register_op(
     wrapper=standard_torchao.wrapper,
     requires=("torchao",),
     all_gather=standard_torchao.all_gather_spec,
+)
+
+register_op(
+    "gated_mlp",
+    "standard",
+    "torchao",
+    description="Ascend 950 TorchAO MXFP8 or HiFloat8 gated MLP with optional activation clamping",
+    wrapper=standard_torchao.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("torchao", "torchao_ascend"),
 )
 
 register_op(

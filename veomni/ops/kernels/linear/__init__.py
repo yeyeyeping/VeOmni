@@ -27,7 +27,7 @@ The ``qat`` row sits next to the eager reference: it fake-quantizes both GEMM
 operands and keeps the multiply in the model dtype, which is what an emulated
 low-precision deployment GEMM computes. NVIDIA uses TileLang; AMD gfx942/gfx950
 uses the equivalent Triton quantizers.
-``torchao`` serves TorchAO's dynamic FP8 and block-scaled MXFP8 GEMMs plus FP4 fake
+``torchao`` serves dynamic FP8, block-scaled MXFP8, Ascend HiFloat8 and FP4 fake
 quantization. It is ``standard`` only, so a model that also binds ``grouped`` (DeepSeek-V4) uses it
 only on ``standard`` sites.
 
@@ -37,10 +37,10 @@ emulates the same rounding and multiplies in the model dtype, so the two are
 different kernels behind one field rather than two settings of one kernel.
 
 The precision is a row *argument* (``dtype``), not part of the name: ``qat`` is
-FP8-only (``dtype="fp8"``), and ``torchao`` serves FP8, MXFP8, NVFP4, and MXFP4.
+FP8-only (``dtype="fp8"``), and ``torchao`` serves FP8, MXFP8, HiFloat8, NVFP4, and MXFP4.
 """
 
-from ...platform import GpuKernelRequirement, NvidiaGpuPlatform
+from ...platform import GpuKernelRequirement, NpuKernelRequirement, NvidiaGpuPlatform
 from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .grouped import deepgemm as grouped_deepgemm
@@ -86,6 +86,16 @@ register_op(
     wrapper=standard_torchao.wrapper,
     requires=("torchao",),
     all_gather=standard_torchao.all_gather_spec,
+)
+
+register_op(
+    "linear",
+    "standard",
+    "torchao",
+    description="Ascend 950 TorchAO MXFP8 or HiFloat8 dense projection",
+    wrapper=standard_torchao.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("torchao", "torchao_ascend"),
 )
 
 register_op(

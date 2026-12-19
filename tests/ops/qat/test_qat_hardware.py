@@ -50,9 +50,22 @@ def _nested_model(**ops_fields) -> SimpleNamespace:
 
 
 def _device(monkeypatch, *, cuda: bool, capability: int, hip: str | None = None):
+    monkeypatch.setattr("veomni.utils.device.get_device_type", lambda: "cuda" if cuda else "cpu")
     monkeypatch.setattr("veomni.utils.device.IS_CUDA_AVAILABLE", cuda)
     monkeypatch.setattr("veomni.utils.device.get_gpu_compute_capability", lambda _device=None: capability)
     monkeypatch.setattr(torch.version, "hip", hip)
+
+
+@pytest.mark.parametrize("field", ["linear_implementation", "gated_mlp_implementation"])
+def test_npu_torchao_format_selection(monkeypatch, field):
+    monkeypatch.setattr("veomni.utils.device.get_device_type", lambda: "npu")
+    monkeypatch.setattr("veomni.utils.device.get_gpu_compute_capability", lambda: pytest.fail("CUDA queried on NPU"))
+    for dtype in ("mxfp8", "hifp8"):
+        selection = OpsSelection(name="torchao", kwargs={"dtype": dtype})
+        reject_qat_without_native_bf16(_model(**{field: selection}))
+    for kwargs in ({}, {"dtype": "fp8"}, {"dtype": "mxfp4"}, {"dtype": "mxfp8", "emulated": True}):
+        with pytest.raises(ValueError, match="Ascend torchao"):
+            reject_qat_without_native_bf16(_model(**{field: OpsSelection(name="torchao", kwargs=kwargs)}))
 
 
 def test_leaves_a_model_without_torchao_rows_alone(monkeypatch):

@@ -34,7 +34,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Hardware extras gpu / rocm / npu / npu_aarch64 are mutually exclusive
+# Hardware extras gpu / rocm / npu / npu_aarch64 / npu_torchao are mutually exclusive
 # (`[tool.uv].conflicts`). MagiAttention is optional NVIDIA SM100+ and
 # requires gpu: `uv sync --extra gpu --extra magi`. torchao (FP8/MXFP8 training
 # and FP4 QAT) is optional too: `uv sync --extra gpu --extra float8`.
@@ -203,6 +203,28 @@ npu_aarch64 = [
   "hf_transfer",
 ]
 
+# Ascend 950 TorchAO projections require torch >= 2.11. Keep the existing
+# 2.10 NPU environments intact. Install the matching torchao-ascend separately.
+npu_torchao = [
+  "veomni[float8]",
+  "torch==2.11.0+cpu",
+  "torch-npu==2.11.0",
+  "torchvision==0.26.0+cpu",
+  "torchaudio==2.11.0+cpu",
+  "torchcodec==0.12.0+cpu; platform_machine == 'x86_64'",
+  "decorator>=5.2.1",
+  "scipy>=1.16.2",
+  "av>=14.3.0,<15.0; python_version == '3.11' and platform_machine == 'x86_64'",
+  "av>=14.2.0,<14.3; python_version == '3.11' and platform_machine == 'aarch64'",
+  "av>=14.0.0,<14.3; python_version == '3.12'",
+  "librosa>=0.11.0,<0.12",
+  "soundfile>=0.13.1,<0.14",
+  "diffusers==0.37.0",
+  "ftfy",
+  "megatron-energon>=7.2.1",
+  "hf_transfer",
+]
+
 [dependency-groups]
 dev = [
   {include-group = "lint"},
@@ -257,6 +279,10 @@ override-dependencies = [
     "torchaudio==2.10.0+cpu; (extra == 'npu')",
     "torchvision==0.25.0+cpu; (extra == 'npu')",
     "torchcodec==0.10.0; (extra == 'npu')",
+    "torch==2.11.0+cpu; (extra == 'npu_torchao')",
+    "torchaudio==2.11.0+cpu; (extra == 'npu_torchao')",
+    "torchvision==0.26.0+cpu; (extra == 'npu_torchao')",
+    "torchcodec==0.12.0+cpu; (extra == 'npu_torchao') and platform_machine == 'x86_64'",
     # TileKernels 1.0.0 requires TileLang >=0.1.9; FlashQLA 0.1.2 pins ==0.1.9.
     # Kept as an explicit floor so both backends stay on the validated version.
     "tilelang==0.1.9; (extra == 'gpu')",
@@ -268,6 +294,7 @@ conflicts = [
     { extra = "rocm" },
     { extra = "npu" },
     { extra = "npu_aarch64" },
+    { extra = "npu_torchao" },
   ],
   [
     { extra = "magi" },
@@ -280,6 +307,10 @@ conflicts = [
   [
     { extra = "magi" },
     { extra = "npu_aarch64" },
+  ],
+  [
+    { extra = "magi" },
+    { extra = "npu_torchao" },
   ],
 ]
 
@@ -299,6 +330,7 @@ magi-to-hstu-cuda = { git = "https://github.com/demonatic/flash-attention.git", 
 # rocm uses direct URLs into the amd-rocm index for the packages that carry
 # per-extra overrides: an index source there conflicts with npu's pytorch index.
 torch = [
+  { index = "pytorch", extra = "npu_torchao" },
   { index = "pytorch", extra = "npu" },
   { url = "https://repo.amd.com/rocm/whl-multi-arch/torch-2.12.0%2Brocm7.14.0-cp311-cp311-linux_x86_64.whl", extra = "rocm", marker = "python_version == '3.11'" },
   { url = "https://repo.amd.com/rocm/whl-multi-arch/torch-2.12.0%2Brocm7.14.0-cp312-cp312-linux_x86_64.whl", extra = "rocm", marker = "python_version == '3.12'" },
@@ -310,6 +342,7 @@ torch = [
   { url = "https://download.pytorch.org/whl/cu130/torch-2.11.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl", extra = 'gpu', marker = "sys_platform == 'linux' and python_version == '3.12' and platform_machine == 'x86_64'" },
 ]
 torchvision = [
+  { index = "pytorch", extra = "npu_torchao" },
   { index = "pytorch", extra = "gpu" },
   { index = "pytorch", extra = "npu" },
   { index = "pytorch", extra = "npu_aarch64" },
@@ -317,6 +350,7 @@ torchvision = [
   { url = "https://repo.amd.com/rocm/whl-multi-arch/torchvision-0.27.0%2Brocm7.14.0-cp312-cp312-linux_x86_64.whl", extra = "rocm", marker = "python_version == '3.12'" },
 ]
 torchaudio = [
+  { index = "pytorch", extra = "npu_torchao" },
   { index = "pytorch", extra = "gpu" },
   { index = "pytorch", extra = "npu" },
   { index = "pytorch", extra = "npu_aarch64" },
@@ -336,6 +370,7 @@ amd-torch-device-gfx950 = { index = "amd-rocm", extra = "rocm" }
 amd-torchvision-device-gfx942 = { index = "amd-rocm", extra = "rocm" }
 amd-torchvision-device-gfx950 = { index = "amd-rocm", extra = "rocm" }
 torchcodec = [
+  { index = "pytorch-cpu", extra = "npu_torchao" },
   { url = "https://download.pytorch.org/whl/cpu/torchcodec-0.14.0%2Bcpu-cp311-cp311-manylinux_2_28_x86_64.whl", extra = "rocm", marker = "python_version == '3.11'" },
   { url = "https://download.pytorch.org/whl/cpu/torchcodec-0.14.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl", extra = "rocm", marker = "python_version == '3.12'" },
   { url = "https://download.pytorch.org/whl/cu130/torchcodec-0.12.0%2Bcu130-cp311-cp311-manylinux_2_28_aarch64.whl", extra = "gpu", marker = "sys_platform == 'linux' and python_version == '3.11' and platform_machine == 'aarch64'" },
@@ -379,10 +414,10 @@ deep-gemm = [
 # Pinned wheels avoid FFmpeg build dep in CI. x86_64: 3.11 → 14.4.0,
 # 3.12 → 14.2.0. aarch64: 14.2.0 for both (14.4.0 has no aarch64 wheel).
 av = [
-  { url = "https://files.pythonhosted.org/packages/f8/9a/8ffabfcafb42154b4b3a67d63f9b69e68fa8c34cb39ddd5cb813dd049ed4/av-14.4.0-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", marker = "(extra == 'gpu' or extra == 'npu' or extra == 'rocm') and sys_platform == 'linux' and python_version == '3.11' and platform_machine == 'x86_64'" },
-  { url = "https://files.pythonhosted.org/packages/ed/e8/cf60f3fcde3d0eedee3e9ff66b674a9b85bffc907dccebbc56fb5ac4a954/av-14.2.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", marker = "(extra == 'gpu' or extra == 'npu' or extra == 'rocm') and sys_platform == 'linux' and python_version == '3.12' and platform_machine == 'x86_64'" },
-  { url = "https://files.pythonhosted.org/packages/18/68/a9398e36676721f335720173c856d26c4031203b8323ea43dd132c17cc34/av-14.2.0-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", marker = "(extra == 'gpu' or extra == 'npu_aarch64') and sys_platform == 'linux' and python_version == '3.11' and platform_machine == 'aarch64'" },
-  { url = "https://files.pythonhosted.org/packages/d3/c3/a174388d393f1564ad4c1b8300eb4f3e972851a4d392c1eba66a6848749e/av-14.2.0-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", marker = "(extra == 'gpu' or extra == 'npu_aarch64') and sys_platform == 'linux' and python_version == '3.12' and platform_machine == 'aarch64'" },
+  { url = "https://files.pythonhosted.org/packages/f8/9a/8ffabfcafb42154b4b3a67d63f9b69e68fa8c34cb39ddd5cb813dd049ed4/av-14.4.0-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", marker = "(extra == 'gpu' or extra == 'npu' or extra == 'npu_torchao' or extra == 'rocm') and sys_platform == 'linux' and python_version == '3.11' and platform_machine == 'x86_64'" },
+  { url = "https://files.pythonhosted.org/packages/ed/e8/cf60f3fcde3d0eedee3e9ff66b674a9b85bffc907dccebbc56fb5ac4a954/av-14.2.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", marker = "(extra == 'gpu' or extra == 'npu' or extra == 'npu_torchao' or extra == 'rocm') and sys_platform == 'linux' and python_version == '3.12' and platform_machine == 'x86_64'" },
+  { url = "https://files.pythonhosted.org/packages/18/68/a9398e36676721f335720173c856d26c4031203b8323ea43dd132c17cc34/av-14.2.0-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", marker = "(extra == 'gpu' or extra == 'npu_aarch64' or extra == 'npu_torchao') and sys_platform == 'linux' and python_version == '3.11' and platform_machine == 'aarch64'" },
+  { url = "https://files.pythonhosted.org/packages/d3/c3/a174388d393f1564ad4c1b8300eb4f3e972851a4d392c1eba66a6848749e/av-14.2.0-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", marker = "(extra == 'gpu' or extra == 'npu_aarch64' or extra == 'npu_torchao') and sys_platform == 'linux' and python_version == '3.12' and platform_machine == 'aarch64'" },
 ]
 
 [[tool.uv.index]]

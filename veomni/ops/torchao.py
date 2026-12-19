@@ -23,7 +23,9 @@ Covers the formats exposed by the ``torchao`` op row:
   emulated mode.
 * **Block-scaled MXFP8** (``torchao_mxfp8_linear``): forward and backward
   GEMMs with E4M3 values and one E8M0 scale per 32 elements, native on
-  SM100+ or emulated.
+  SM100+ and Ascend 950, or emulated on CPU/CUDA.
+* **HiFloat8** (``torchao_hifp8_linear``): per-tensor Ascend 950 training
+  through the ``torchao.hifloat8`` extension.
 * **FP4 fake quantization** (``torchao_fake_quant``, ``nvfp4_fake_quant``):
   emulated NVFP4 (16-wide groups, E4M3 block scale + FP32 per-tensor scale) and
   MXFP4 (32-wide groups, E8M0 power-of-two block scale) straight-through
@@ -59,6 +61,7 @@ __all__ = [
     "nvfp4_fake_quant",
     "torchao_fake_quant",
     "torchao_fp8_linear",
+    "torchao_hifp8_linear",
     "torchao_mxfp8_linear",
     "validate_float8_recipe",
 ]
@@ -77,8 +80,26 @@ _FP4_BLOCK_SIZES = {"nvfp4": NVFP4_BLOCK_SIZE, "mxfp4": MXFP4_BLOCK_SIZE}
 
 
 def default_emulated(dtype: str) -> bool:
-    """FP8 and MXFP8 default to native GEMMs; NVFP4 and MXFP4 default to emulation."""
+    """Use native GEMMs for FP8 formats and emulation for NVFP4 and MXFP4."""
     return dtype in FP4_SUPPORTED_DTYPES
+
+
+def _validate_torchao_device(device_type: str, dtype: str, emulated: bool) -> None:
+    """Enforce the same format selection at training setup and direct op calls."""
+    if device_type == "npu":
+        if dtype not in ("mxfp8", "hifp8") or emulated:
+            raise ValueError("Ascend torchao requires dtype='mxfp8' or 'hifp8' with emulated=False.")
+    elif dtype == "hifp8":
+        raise ValueError("torchao dtype='hifp8' requires an Ascend 950 NPU.")
+
+
+def _resolve_emulated(op: str, x: Tensor, dtype: str, emulated: bool | None) -> bool:
+    if emulated is None:
+        emulated = default_emulated(dtype)
+    elif type(emulated) is not bool:
+        raise ValueError(f"{op}_implementation='torchao': emulated must be a bool or None, got {emulated!r}.")
+    _validate_torchao_device(x.device.type, dtype, emulated)
+    return emulated
 
 
 def validate_float8_recipe(recipe: str) -> str:
@@ -94,8 +115,9 @@ def _require_torchao_version() -> None:
         installed_version = version("torchao")
     except PackageNotFoundError as exc:
         raise ImportError(
-            f"TorchAO-backed low-precision training requires torchao=={TORCHAO_REQUIRED_VERSION}, which is an optional extra: "
-            "uv sync --extra gpu --extra float8 --dev"
+            f"TorchAO-backed low-precision training requires torchao=={TORCHAO_REQUIRED_VERSION}. "
+            "Use 'uv sync --extra gpu --extra float8' on NVIDIA or 'uv sync --extra npu_torchao' "
+            "and a matching torchao-ascend build on Ascend 950."
         ) from exc
     if Version(installed_version).public != TORCHAO_REQUIRED_VERSION:
         raise ImportError(
@@ -239,12 +261,35 @@ def torchao_fp8_linear(
     return output
 
 
+_CHECKED_ASCEND_DEVICES: set[torch.device] = set()
+
+
+@torch._dynamo.assume_constant_result
+def _require_ascend_runtime(target: torch.device) -> None:
+    """Install TorchAO dispatchers before the first MXTensor or HiFloat8 call."""
+    if target.type != "npu":
+        raise ValueError("Ascend TorchAO projections require an Ascend 950 NPU.")
+    if target in _CHECKED_ASCEND_DEVICES:
+        return
+    name = torch.get_device_module(target).get_device_name(target)
+    if "Ascend950" not in name and "Ascend910_95" not in name:
+        raise RuntimeError(f"Native Ascend TorchAO projections require Ascend 950, got {name!r}.")
+    _require_torchao_version()
+    import torchao_ascend
+
+    torchao_ascend.activate()
+    _CHECKED_ASCEND_DEVICES.add(target)
+
+
 _CHECKED_MXFP8_DEVICES: set[torch.device | None] = set()
 
 
 @torch._dynamo.assume_constant_result
 def _require_mxfp8_runtime(native_device: torch.device | None) -> None:
     """Check the pinned API and native execution device outside the compiled graph."""
+    if native_device is not None and native_device.type == "npu":
+        _require_ascend_runtime(native_device)
+        return
     if native_device in _CHECKED_MXFP8_DEVICES:
         return
     from .platform import NVIDIA_SM100_PLUS
@@ -254,7 +299,7 @@ def _require_mxfp8_runtime(native_device: torch.device | None) -> None:
         not device.is_nvidia_cuda_device(native_device)
         or device.get_gpu_compute_capability(native_device) < NVIDIA_SM100_PLUS.min_cc
     ):
-        raise RuntimeError(f"Native MXFP8 requires an NVIDIA CUDA SM100+ device, got {native_device}.")
+        raise RuntimeError(f"Native MXFP8 requires NVIDIA CUDA SM100+ or Ascend 950, got {native_device}.")
     _CHECKED_MXFP8_DEVICES.add(native_device)
 
 
@@ -350,10 +395,12 @@ def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, 
 
     Accepts local FP32 or BF16 inputs and a plain or FSDP2-gathered MXFP8
     weight with positive dimensions divisible by 32. Arbitrary leading token
-    dimensions, including empty batches, are supported. Set ``emulated=True`` to run without SM100+.
+    dimensions, including empty batches, are supported. Native devices are SM100+ and Ascend 950.
     """
     if type(emulated) is not bool:
         raise ValueError(f"MXFP8 emulated flag must be a bool, got {emulated!r}.")
+    if emulated and x.device.type == "npu":
+        raise ValueError("Ascend MXFP8 requires emulated=False.")
     if isinstance(x, DTensor) or isinstance(weight, DTensor) or isinstance(bias, DTensor):
         raise TypeError("torchao MXFP8 linear expects local tensor operands.")
     if weight.ndim != 2 or any(size == 0 or size % MXFP8_BLOCK_SIZE for size in weight.shape):
@@ -384,6 +431,45 @@ def _mxfp8_model_projection(
     output = torchao_mxfp8_linear(x, weight, bias, emulated=emulated)
     output_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
     return output.to(output_dtype)
+
+
+_HIFP8_CONFIG = None
+
+
+@torch._dynamo.assume_constant_result
+def _hifp8_config():
+    """Build the immutable per-tensor policy after the NPU extension is active."""
+    global _HIFP8_CONFIG
+    if _HIFP8_CONFIG is None:
+        from torchao.hifloat8 import HiFloat8LinearConfig
+
+        _HIFP8_CONFIG = HiFloat8LinearConfig(
+            input_dst_type_max=15.0, weight_dst_type_max=15.0, grad_dst_type_max=224.0
+        )
+    return _HIFP8_CONFIG
+
+
+def torchao_hifp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
+    """Apply Ascend per-tensor HiFloat8 training to local BF16 projection operands."""
+    if any(isinstance(t, DTensor) for t in (x, weight, bias)):
+        raise TypeError("HiFloat8 linear requires local tensor operands.")
+    if weight.device != x.device or (bias is not None and bias.device != x.device):
+        raise ValueError("HiFloat8 linear operands must be on the same device.")
+    if weight.ndim != 2 or x.ndim == 0 or x.shape[-1] != weight.shape[1] or min(weight.shape) == 0:
+        raise ValueError("HiFloat8 linear requires a positive 2D weight and matching input width.")
+    if bias is not None and bias.shape != (weight.shape[0],):
+        raise ValueError("HiFloat8 linear bias must match the output width.")
+    _require_ascend_runtime(x.device)
+    if torch.is_autocast_enabled(x.device.type) and torch.get_autocast_dtype(x.device.type) == torch.bfloat16:
+        x = x.bfloat16() if x.dtype == torch.float32 else x
+        weight = weight.bfloat16() if weight.dtype == torch.float32 else weight
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise TypeError("HiFloat8 linear requires BF16 operands or FP32 under BF16 NPU autocast.")
+    if x.numel() == 0:
+        return F.linear(x, weight, bias.to(x.dtype) if bias is not None else None)
+    from torchao.hifloat8 import hifloat8_linear
+
+    return hifloat8_linear(x, weight, bias, config=_hifp8_config())
 
 
 def _nvfp4_roundtrip(x: Tensor, block_size: int) -> Tensor:

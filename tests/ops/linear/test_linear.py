@@ -445,6 +445,16 @@ def test_emulated_mxfp8_matches_independent_oracle(tokens, weight_dtype, autocas
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("tokens", [1, 33, 65])
+def test_ascend_mxfp8_matches_independent_oracle(tokens):
+    if not device.IS_NPU_AVAILABLE or not is_package_available("torchao_ascend"):
+        pytest.skip("Requires torchao-ascend on an NPU.")
+    if not device.get_device_name().startswith(("Ascend950", "Ascend910_95")):
+        pytest.skip("Native MXFP8 requires Ascend 950.")
+    _check_mxfp8_projection(tokens, torch.bfloat16, "npu", emulated=False, autocast_dtype=torch.bfloat16)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.parametrize(("tokens", "autocast_dtype"), [(1, torch.float16), (33, None)])
 def test_native_mxfp8_matches_independent_oracle(tokens, autocast_dtype):
     if not device.IS_CUDA_AVAILABLE or torch.version.hip is not None or device.get_gpu_compute_capability() < 100:

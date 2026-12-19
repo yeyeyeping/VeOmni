@@ -1,4 +1,4 @@
-# Low-Precision Training (FP8, MXFP8, FP4 QAT, and DeepGEMM MoE)
+# Low-Precision Training (FP8, MXFP8, HiFloat8, FP4 QAT, and DeepGEMM MoE)
 
 VeOmni configures low-precision training **per op family** through
 `model.ops_implementation`, rather than through a global quantization switch or
@@ -6,6 +6,7 @@ module-swapping patch:
 
 | Field | Low-precision rows | Supported `dtype` | Execution | Hardware / Extra |
 | --- | --- | --- | --- | --- |
+| `linear_implementation` / `gated_mlp_implementation` | `torchao` (`standard` only) | `mxfp8` / `hifp8` | Native block-scaled MXFP8 or per-tensor HiFloat8 | Ascend 950, `--extra npu_torchao` and `torchao-ascend` |
 | `linear_implementation` | `torchao` (`standard` only) | `fp8` / `mxfp8` (`emulated: false`), `nvfp4` / `mxfp4` (`emulated: true`) | Dynamic FP8, block-scaled MXFP8, or FP4 fake-quant | `--extra float8` (`torchao==0.18.0`); SM89+ for native FP8, SM100+ for native MXFP8, CPU / SM80+ for emulated |
 | `linear_implementation` | `qat` (`standard`, `grouped`) | `fp8` | Blockwise FP8 fake-quant | NVIDIA SM90+ with `tilelang`, or AMD gfx942/gfx950 with `triton` |
 | `linear_implementation` | `deepgemm` (`standard`, `grouped`) | `fp8` only | Native FP8 GEMM (forward, dgrad, wgrad) | Hopper SM90 / Blackwell SM100, `deep_gemm` + `triton` |
@@ -35,17 +36,31 @@ See [Op Selection](ops.md) for the registry overview and DeepGEMM MoE knobs.
 
 ## Install
 
-The `torchao` backend (used by `linear_implementation: torchao` and
-`gated_mlp_implementation: torchao` for FP8, MXFP8, and FP4 QAT) is an optional
-extra so jobs that do not select it avoid pulling it in:
+On NVIDIA GPUs, install the optional `float8` extra to use the `torchao`
+backend for Linear and Gated MLP.
 
 ```bash
 uv sync --locked --extra gpu --extra float8 --dev
 source .venv/bin/activate      # train.sh resolves torchrun from PATH
 ```
 
+On Ascend 950 (Linux x86_64 or aarch64), use the dedicated `npu_torchao`
+extra. It includes PyTorch 2.11, torch-npu 2.11 and TorchAO 0.18.0. Install
+a matching [torchao-ascend](https://gitcode.com/Ascend/torchao-ascend) 0.18
+build in the same environment. For example, with a local extension checkout
+and a compatible CANN environment, run the following commands.
+
+```bash
+uv sync --locked --extra npu_torchao
+source .venv/bin/activate
+uv pip install -e /path/to/torchao-ascend
+```
+
+Use this extra on its own. The existing `npu` and `npu_aarch64` extras
+and the Ascend images pinned to PyTorch 2.10 use a different runtime.
+
 Selecting `torchao` without `torchao` installed raises an explicit error at
-model construction. The FP8 and MXFP8 implementations also check the installed
+model construction. The FP8, MXFP8 and HiFloat8 implementations also check the installed
 torchao version at runtime because they use version-specific APIs.
 
 > **PEFT interop note**: `peft==0.18.1` (from the `gpu` extra) imports
@@ -226,6 +241,34 @@ covered by these tables.
 
 ---
 
+## Ascend 950 projections
+
+Choose `mxfp8` or `hifp8` independently for each standard projection family.
+The example uses the same MXFP8 implementation as GPU for attention and
+Ascend HiFloat8 for all three MLP projections. Both families default to
+`eager` when omitted on NPU.
+
+```yaml
+model:
+  ops_implementation:
+    linear_implementation:
+      name: torchao
+      kwargs: {dtype: mxfp8}
+    gated_mlp_implementation:
+      name: torchao
+      kwargs: {dtype: hifp8}
+```
+
+HiFloat8 uses `torchao.hifloat8.hifloat8_linear` with one scale per tensor.
+The input, weight, and output-gradient quantization targets are 15, 15,
+and 224 respectively. Supply BF16 operands or FP32 under BF16 autocast.
+HiFloat8 accepts neither `block_size` nor `recipe`. The activation and
+optional clamp follow the standard Gated MLP implementation.
+
+Ascend supports native compute only. Leave `emulated` unset or false and
+use ordinary FSDP2 AllGather. Grouped projections and expert GEMMs are
+outside these two selections.
+
 ## TorchAO MXFP8 (`dtype: mxfp8`)
 
 Select MXFP8 on either dense op family. For example, this configuration runs
@@ -242,7 +285,8 @@ model:
       kwargs: {dtype: mxfp8}
 ```
 
-Native MXFP8 requires NVIDIA SM100+ and `torchao==0.18.0`. Set `emulated: true`
+Native MXFP8 requires `torchao==0.18.0` and either NVIDIA SM100+ or
+Ascend 950 with `torchao-ascend`. On CPU or CUDA, set `emulated: true`
 in a row's `kwargs` for emulation. The input and output feature dimensions must
 both be multiples of 32. Token counts may be ragged or zero.
 
@@ -281,7 +325,7 @@ avoid Dynamo's recompilation limit. CPU Inductor lacks the E8M0 scale lowering. 
 
 ### Optional FSDP2 AllGather
 
-To quantize weights before the collective, add this setting alongside the
+On NVIDIA GPUs, to quantize weights before the collective, add this setting alongside the
 MXFP8 op selections above.
 
 ```yaml

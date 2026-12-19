@@ -62,6 +62,7 @@ optional_roots = {
     "sageattention",
     "tile_kernels",
     "tilelang",
+    "torchao_ascend",
     "triton",
 }
 

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Standard dense linear torchao implementation (FP8, MXFP8, NVFP4, MXFP4).
+"""Standard dense linear torchao implementation (FP8, MXFP8, HiFloat8, NVFP4, MXFP4).
 
 ``dtype`` selects the low-precision format:
 
@@ -21,7 +21,8 @@
   ``aten::_scaled_mm`` on NVIDIA SM89+); ``emulated=True`` runs torchao's
   emulated float8 path without SM89+ hardware.
 * ``"mxfp8"``: block-scaled E4M3 GEMMs with 32 values per E8M0 scale. Defaults
-  to native execution on NVIDIA SM100+; set ``emulated=True`` for emulation.
+  to native execution on NVIDIA SM100+ or Ascend 950. Emulation is CPU/CUDA only.
+* ``"hifp8"``: per-tensor HiFloat8 GEMMs on Ascend 950.
 * ``"nvfp4"`` / ``"mxfp4"``: torchao FP4 fake-quantization (QAT). Defaults to
   ``emulated=True``; native FP4 (``emulated=False``) is not implemented yet.
 """
@@ -35,10 +36,11 @@ from ....torchao import (
     DEFAULT_FLOAT8_RECIPE,
     MXFP8_BLOCK_SIZE,
     _mxfp8_model_projection,
-    default_emulated,
+    _resolve_emulated,
     torchao_all_gather_spec,
     torchao_fake_quant,
     torchao_fp8_linear,
+    torchao_hifp8_linear,
     validate_float8_recipe,
 )
 from ....torchao import FP4_SUPPORTED_DTYPES as _FP4_DTYPES
@@ -46,16 +48,7 @@ from .._module import resolve_projection
 
 
 #: Formats this row serves via its ``dtype`` argument.
-SUPPORTED_DTYPES: tuple[str, ...] = ("fp8", "mxfp8", *_FP4_DTYPES)
-
-
-def _resolve_emulated(dtype: str, emulated: bool | None) -> bool:
-    """Apply the format default or validate an explicit emulation setting."""
-    if emulated is None:
-        return default_emulated(dtype)
-    if type(emulated) is not bool:
-        raise ValueError(f"linear_implementation='torchao': emulated must be a bool or None, got {emulated!r}.")
-    return emulated
+SUPPORTED_DTYPES: tuple[str, ...] = ("fp8", "mxfp8", "hifp8", *_FP4_DTYPES)
 
 
 def wrapper(
@@ -70,15 +63,16 @@ def wrapper(
     """Run ``linear`` through torchao at the precision ``dtype`` names.
 
     ``dtype`` picks the format: ``"fp8"`` (dynamic float8 with ``recipe``
-    scaling), ``"mxfp8"`` (32-wide E4M3 blocks), ``"nvfp4"`` (16-wide groups, E4M3 block scale + FP32 per-tensor
-    scale), or ``"mxfp4"`` (32-wide groups, E8M0 power-of-two scale).
-    Both FP8 formats default to native GEMMs. FP4 layouts default to emulated QAT.
+    scaling), ``"mxfp8"`` (32-wide E4M3 blocks), ``"hifp8"`` (Ascend per-tensor),
+    ``"nvfp4"`` (16-wide groups, E4M3 block scale + FP32 per-tensor scale), or
+    ``"mxfp4"`` (32-wide groups, E8M0 power-of-two scale).
+    FP8 formats default to native GEMMs. FP4 layouts default to emulated QAT.
     """
     if dtype not in SUPPORTED_DTYPES:
         raise ValueError(
             f"linear_implementation='torchao' cannot run with dtype={dtype!r}; supported dtypes: {SUPPORTED_DTYPES}."
         )
-    use_emulated = _resolve_emulated(dtype, emulated)
+    use_emulated = _resolve_emulated("linear", x, dtype, emulated)
 
     if dtype == "fp8":
         if block_size is not None:
@@ -96,6 +90,8 @@ def wrapper(
             f"linear_implementation='torchao' with dtype={dtype!r} does not accept recipe={recipe!r}; "
             "recipe is only valid for dtype='fp8'."
         )
+    if dtype == "hifp8" and block_size is not None:
+        raise ValueError("HiFloat8 uses per-tensor scaling and does not accept block_size.")
     if dtype == "mxfp8" and block_size not in (None, MXFP8_BLOCK_SIZE):
         raise ValueError(f"linear_implementation='torchao' with dtype='mxfp8' requires block_size={MXFP8_BLOCK_SIZE}.")
     if dtype in _FP4_DTYPES and not use_emulated:
@@ -105,6 +101,8 @@ def wrapper(
     bias = getattr(linear, "bias", None)
     if dtype == "mxfp8":
         return _mxfp8_model_projection(x, weight, bias, emulated=use_emulated)
+    if dtype == "hifp8":
+        return torchao_hifp8_linear(x, weight, bias)
     quantize = torchao_fake_quant(dtype)
     return F.linear(quantize(x, block_size), quantize(weight, block_size), bias)
 
