@@ -1288,7 +1288,8 @@ def test_torchao_mxfp8_honors_explicit_fp32_clamp(monkeypatch):
     """MXFP8 path casts the FP32-widened activation back to gate.dtype before down-proj."""
     from veomni.ops.kernels.gated_mlp.standard import torchao as gated_torchao
 
-    def fake_mxfp8(inp, weight, bias=None, *, emulated):
+    def fake_mxfp8(inp, weight, bias=None, *, emulated, dual_axis):
+        assert not dual_axis
         return F.linear(inp, weight, bias)
 
     monkeypatch.setattr(gated_torchao, "_mxfp8_model_projection", fake_mxfp8)

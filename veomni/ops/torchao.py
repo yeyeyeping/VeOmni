@@ -89,10 +89,14 @@ def default_emulated(dtype: str) -> bool:
     return dtype in FP4_SUPPORTED_DTYPES
 
 
-def _validate_torchao_device(device_type: str, dtype: str, emulated: bool) -> None:
+def _validate_torchao_device(device_type: str, dtype: str, emulated: bool, dual_axis: bool = False) -> None:
     """Enforce the same format selection at training setup and direct op calls."""
     if dtype not in SUPPORTED_DTYPES:
         raise ValueError(f"Unknown torchao dtype={dtype!r} on {device_type}. Expected one of {SUPPORTED_DTYPES}.")
+    if type(dual_axis) is not bool:
+        raise ValueError(f"torchao dual_axis must be a bool, got {dual_axis!r}.")
+    if dual_axis and (device_type != "npu" or dtype != "mxfp8" or emulated):
+        raise ValueError("torchao dual_axis=True requires Ascend 950, dtype='mxfp8' and emulated=False.")
     if device_type == NpuKernelRequirement.device:
         if dtype in FP4_SUPPORTED_DTYPES:
             raise ValueError(f"torchao cannot run dtype={dtype!r} on npu. FP4 emulation requires CPU or CUDA.")
@@ -106,12 +110,12 @@ def _validate_torchao_device(device_type: str, dtype: str, emulated: bool) -> No
         raise NotImplementedError(f"torchao native FP4 is not implemented for dtype={dtype!r}. Use emulated=True.")
 
 
-def _resolve_emulated(op: str, x: Tensor, dtype: str, emulated: bool | None) -> bool:
+def _resolve_emulated(op: str, x: Tensor, dtype: str, emulated: bool | None, dual_axis: bool = False) -> bool:
     if emulated is None:
         emulated = default_emulated(dtype)
     elif type(emulated) is not bool:
         raise ValueError(f"{op}_implementation='torchao': emulated must be a bool or None, got {emulated!r}.")
-    _validate_torchao_device(x.device.type, dtype, emulated)
+    _validate_torchao_device(x.device.type, dtype, emulated, dual_axis)
     return emulated
 
 
@@ -344,14 +348,19 @@ def _quantize_mxfp8(tensor: Tensor, emulated: bool) -> Tensor:
     )
 
 
-def _mxfp8_wgrad_operand(rows: Tensor, emulated: bool) -> Tensor:
-    """Quantize the transpose in whole 32-token blocks, zero-filling the final block."""
+def _pad_mxfp8_rows(rows: Tensor) -> Tensor:
+    """Zero-fill the final 32-token block used by the weight-gradient GEMM."""
     padding = (-rows.shape[0]) % MXFP8_BLOCK_SIZE
     # A symbolic pad width can be zero at runtime. Branching on its value
-    # specializes the compiled backward separately for aligned and ragged batches.
+    # specializes the compiled graph separately for aligned and ragged batches.
     if isinstance(padding, torch.SymInt) or padding:
-        rows = F.pad(rows, (0, 0, 0, padding))
-    return _quantize_mxfp8(rows.t(), emulated)
+        return F.pad(rows, (0, 0, 0, padding))
+    return rows
+
+
+def _mxfp8_wgrad_operand(rows: Tensor, emulated: bool) -> Tensor:
+    """Quantize the transpose in whole 32-token blocks."""
+    return _quantize_mxfp8(_pad_mxfp8_rows(rows).t(), emulated)
 
 
 def _mxfp8_weight_operand(weight: Tensor, emulated: bool, *, transposed: bool = False) -> Tensor:
@@ -409,17 +418,50 @@ class _MXFP8LinearFunction(torch.autograd.Function):
         return grad_input, grad_weight, None
 
 
-def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, *, emulated: bool = False) -> Tensor:
+def _npu_dual_axis_mxfp8_linear(x: Tensor, weight: Tensor) -> Tensor:
+    """Quantize both reduction directions per operand with Ascend's patched dense mx_mm."""
+    from torchao.prototype.moe_training.mxfp8_linear import mx_mm
+    from torchao.prototype.mx_formats.config import ScaleCalculationMode
+    from torchao.quantization.quantize_.common import KernelPreference
+
+    # The second axis is the token reduction for dW. Slice away padded rows
+    # outside mx_mm so autograd also zero-pads dY before dual-axis quantization.
+    rows = x.reshape(-1, x.shape[-1])
+    padded = _pad_mxfp8_rows(rows)
+    fp8 = torch.float8_e4m3fn
+    output = mx_mm.apply(
+        padded,
+        weight,
+        fp8,
+        fp8,
+        fp8,
+        MXFP8_BLOCK_SIZE,
+        KernelPreference.AUTO,
+        None,
+        None,  # Ascend selects both cast kernels.
+        ScaleCalculationMode.RCEIL,
+        False,  # Quantize the weight-gradient GEMM too.
+        None,  # Plain weight, no prepared AllGather operands.
+        "jit_quant",
+    )
+    if padded is not rows:
+        output = output[: rows.shape[0]]
+    return output.reshape(*x.shape[:-1], weight.shape[0])
+
+
+def torchao_mxfp8_linear(
+    x: Tensor, weight: Tensor, bias: Tensor | None = None, *, emulated: bool = False, dual_axis: bool = False
+) -> Tensor:
     """Compute a BF16 dense projection using 32-wide MXFP8 blocks for all three training GEMMs.
 
     Accepts local FP32 or BF16 inputs and a plain or FSDP2-gathered MXFP8
     weight with positive dimensions divisible by 32. Arbitrary leading token
     dimensions, including empty batches, are supported. Native devices are SM100+ and Ascend 950.
+    On Ascend 950, ``dual_axis=True`` uses the extension's JIT path with BF16 operands.
     """
     if type(emulated) is not bool:
         raise ValueError(f"MXFP8 emulated flag must be a bool, got {emulated!r}.")
-    if emulated:
-        _validate_torchao_device(x.device.type, "mxfp8", emulated)
+    _validate_torchao_device(x.device.type, "mxfp8", emulated, dual_axis)
     if isinstance(x, DTensor) or isinstance(weight, DTensor) or isinstance(bias, DTensor):
         raise TypeError("torchao MXFP8 linear expects local tensor operands.")
     if weight.ndim != 2 or any(size == 0 or size % MXFP8_BLOCK_SIZE for size in weight.shape):
@@ -439,15 +481,18 @@ def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, 
     if x.dtype not in (torch.bfloat16, torch.float32) or weight.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError(f"MXFP8 linear requires BF16 or FP32 inputs and weights, got {x.dtype} and {weight.dtype}.")
     _require_mxfp8_runtime(None if emulated else x.device)
-    output = _MXFP8LinearFunction.apply(x, weight, emulated)
+    if dual_axis and x.numel() != 0:
+        output = _npu_dual_axis_mxfp8_linear(x, weight)
+    else:
+        output = _MXFP8LinearFunction.apply(x, weight, emulated)
     return output if bias is None else output + bias.to(output.dtype)
 
 
 def _mxfp8_model_projection(
-    x: Tensor, weight: Tensor, bias: Tensor | None = None, *, emulated: bool = False
+    x: Tensor, weight: Tensor, bias: Tensor | None = None, *, emulated: bool = False, dual_axis: bool = False
 ) -> Tensor:
     """Return the BF16 MXFP8 result in the dtype used by neighboring model projections."""
-    output = torchao_mxfp8_linear(x, weight, bias, emulated=emulated)
+    output = torchao_mxfp8_linear(x, weight, bias, emulated=emulated, dual_axis=dual_axis)
     output_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
     return output.to(output_dtype)
 

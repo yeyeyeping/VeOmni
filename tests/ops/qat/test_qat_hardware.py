@@ -86,6 +86,25 @@ def test_gpu_torchao_format_selection(monkeypatch, field):
         reject_qat_without_native_bf16(_model(**{field: native_fp4}))
 
 
+@pytest.mark.parametrize("field", ["linear_implementation", "gated_mlp_implementation"])
+def test_dual_axis_requires_native_ascend_mxfp8_at_setup(monkeypatch, field):
+    selection = OpsSelection(
+        name="torchao",
+        kwargs={"dtype": "mxfp8"},
+        overrides=[SiteOverride(site=r"layers\.0\..*", kwargs={"dual_axis": True})],
+    )
+    model = _model(**{field: selection})
+    _device(monkeypatch, cuda=True, capability=100)
+    with pytest.raises(ValueError, match="dual_axis"):
+        reject_qat_without_native_bf16(model)
+    monkeypatch.setattr("veomni.utils.device.get_device_type", lambda: "npu")
+    reject_qat_without_native_bf16(model)
+    for kwargs in ({"dtype": "fp8"}, {"dtype": "hifp8"}, {"dtype": "mxfp8", "emulated": True}):
+        invalid = OpsSelection(name="torchao", kwargs={**kwargs, "dual_axis": True})
+        with pytest.raises(ValueError, match="dual_axis"):
+            reject_qat_without_native_bf16(_model(**{field: invalid}))
+
+
 def test_leaves_a_model_without_torchao_rows_alone(monkeypatch):
     _device(monkeypatch, cuda=True, capability=70)
     reject_qat_without_native_bf16(_model(linear_implementation="qat"))

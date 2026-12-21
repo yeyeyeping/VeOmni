@@ -273,6 +273,36 @@ Ascend supports native compute only. Leave `emulated` unset or false and
 use ordinary FSDP2 AllGather. Grouped projections and expert GEMMs are
 outside these two selections.
 
+### Optional dual-axis MXFP8 on Ascend 950
+
+Set `dual_axis: true` independently for either standard projection family.
+The default is `false`, which preserves single-axis quantization. Enabling
+it requires native `mxfp8` on Ascend 950. Other devices, formats and
+emulation reject this option.
+
+```yaml
+model:
+  ops_implementation:
+    linear_implementation:
+      name: torchao
+      kwargs: {dtype: mxfp8, dual_axis: true}
+    gated_mlp_implementation:
+      name: torchao
+      kwargs: {dtype: mxfp8, dual_axis: true}
+```
+
+Use a `torchao-ascend` build that forwards RCEIL to all three `jit_quant`
+casts (for example, the fix in `0a06ee3`). Older builds can silently use
+FLOOR. The test `tests/ops/test_torchao_npu.py::test_native_dual_axis_rceil_in_all_three_gemms`
+checks the installed backend on an Ascend 950.
+
+The extension quantizes each of the input, weight and output gradient
+along both reduction axes in one call per tensor. It saves the input and
+weight layouts needed for backward. A full training projection uses three
+quantization calls and three GEMMs. The JIT path converts FP32 operands
+to BF16 before quantization, so use BF16 operands when comparing against
+the single-axis path. Token counts need no manual padding.
+
 ## TorchAO MXFP8 (`dtype: mxfp8`)
 
 Select MXFP8 on either dense op family. For example, this configuration runs
@@ -311,8 +341,10 @@ OCP-style FLOOR recipe to match the E2M1 deployment format. Forward and
 input-gradient GEMMs quantize the supplied weight independently along their
 reduction dimensions. The weight-gradient GEMM quantizes the input and output
 gradient along the token dimension. The `torchao_mxfp8_linear` primitive
-returns BF16. Under BF16 or FP16 autocast the quantizer reads BF16 activations
-and keeps the supplied BF16 or FP32 weight precision. The model-facing
+returns BF16. Under BF16 or FP16 autocast the quantizer reads BF16 activations.
+The default path preserves the supplied BF16 or FP32 weight precision.
+The optional Ascend dual-axis path casts FP32 weights to BF16 before quantization.
+The model-facing
 projection returns the active autocast dtype, or the input dtype when autocast
 is off. This also allows an FP32 model
 to enable MXFP8 on a single attention projection. FSDP2 uses its ordinary

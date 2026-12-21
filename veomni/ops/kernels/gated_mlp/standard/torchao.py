@@ -62,6 +62,7 @@ def wrapper(
     block_size: int | None = None,
     recipe: str | None = None,
     emulated: bool | None = None,
+    dual_axis: bool = False,
     activation: str = "silu",
     clamp_dtype: _eager.ClampDtype = "input",
 ) -> Tensor:
@@ -70,6 +71,7 @@ def wrapper(
     ``mlp`` is the model's MLP block; ``render`` reads the plain projection
     weights and refuses wrapped projections rather than silently running at full
     precision. ``dtype`` picks ``"fp8"``, ``"mxfp8"``, ``"hifp8"``, ``"nvfp4"``, or ``"mxfp4"``.
+    On Ascend 950, ``dual_axis=True`` selects dual-axis MXFP8 for all three projections.
 
     An active clamp defaults to the model dtype (``clamp_dtype='input'``); pass
     ``clamp_dtype='fp32'`` to widen the clamp to FP32 before casting back to
@@ -79,7 +81,7 @@ def wrapper(
 
     if clamp_dtype not in _eager.CLAMP_DTYPES:
         raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
-    use_emulated = _resolve_emulated("gated_mlp", x, dtype, emulated)
+    use_emulated = _resolve_emulated("gated_mlp", x, dtype, emulated, dual_axis)
 
     if dtype != "fp8" and recipe is not None:
         raise ValueError(
@@ -104,7 +106,7 @@ def wrapper(
                 raise ValueError(
                     f"gated_mlp_implementation='torchao' with dtype='mxfp8' requires block_size={MXFP8_BLOCK_SIZE}."
                 )
-            project = partial(_mxfp8_model_projection, emulated=use_emulated)
+            project = partial(_mxfp8_model_projection, emulated=use_emulated, dual_axis=dual_axis)
 
         gate_w, gate_b, up_w, up_b, down_w, down_b = render(mlp, impl="torchao", activation=activation).weights
         gate = project(x, gate_w, _eager.optional_bias(gate_b))

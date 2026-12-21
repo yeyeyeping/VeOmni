@@ -54,6 +54,7 @@ def wrapper(
     block_size: int | None = None,
     recipe: str | None = None,
     emulated: bool | None = None,
+    dual_axis: bool = False,
 ) -> Tensor:
     """Run ``linear`` through torchao at the precision ``dtype`` names.
 
@@ -62,8 +63,9 @@ def wrapper(
     ``"nvfp4"`` (16-wide groups, E4M3 block scale + FP32 per-tensor scale), or
     ``"mxfp4"`` (32-wide groups, E8M0 power-of-two scale).
     FP8 formats default to native GEMMs. FP4 layouts default to emulated QAT.
+    Set ``dual_axis=True`` for native MXFP8 dual-axis quantization on Ascend 950.
     """
-    use_emulated = _resolve_emulated("linear", x, dtype, emulated)
+    use_emulated = _resolve_emulated("linear", x, dtype, emulated, dual_axis)
 
     if dtype == "fp8":
         if block_size is not None:
@@ -89,7 +91,7 @@ def wrapper(
     assert shortcut is None
     bias = getattr(linear, "bias", None)
     if dtype == "mxfp8":
-        return _mxfp8_model_projection(x, weight, bias, emulated=use_emulated)
+        return _mxfp8_model_projection(x, weight, bias, emulated=use_emulated, dual_axis=dual_axis)
     if dtype == "hifp8":
         return torchao_hifp8_linear(x, weight, bias)
     quantize = torchao_fake_quant(dtype)

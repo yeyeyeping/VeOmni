@@ -133,20 +133,112 @@ def test_hifp8_forward_backward_and_recipe(monkeypatch):
         assert linear.wrapper(block.gate_proj.float(), x.float(), dtype="hifp8").dtype == torch.bfloat16
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.parametrize(
-    "dtype,recipe",
-    [("fp8", "tensorwise"), ("fp8", "rowwise"), ("fp8", "rowwise_with_gw_hp"), ("mxfp8", None), ("hifp8", None)],
-)
-def test_native_ascend_projections(dtype, recipe):
+@pytest.mark.parametrize("wrapper", [linear.wrapper, gated.wrapper])
+def test_dual_axis_rejects_incompatible_options(wrapper):
+    for target in ("cpu", "cuda"):
+        x = SimpleNamespace(device=SimpleNamespace(type=target))
+        with pytest.raises(ValueError, match="dual_axis"):
+            wrapper(None, x, dtype="mxfp8", dual_axis=True)
+    x = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    for dtype in ("fp8", "hifp8", "mxfp4"):
+        with pytest.raises(ValueError, match="dual_axis"):
+            wrapper(None, x, dtype=dtype, dual_axis=True)
+    for invalid in ("false", 1, None):
+        with pytest.raises(ValueError, match="dual_axis must be a bool"):
+            wrapper(None, x, dtype="mxfp8", dual_axis=invalid)
+
+
+def test_dual_axis_dispatch_and_ragged_gradients(monkeypatch):
+    pytest.importorskip("torchao")
+    from torchao.prototype.moe_training.mxfp8_linear import mx_mm
+    from torchao.prototype.mx_formats.config import ScaleCalculationMode
+    from torchao.quantization.quantize_.common import KernelPreference
+
+    calls = []
+
+    def jit(rows, weight, *args):
+        fp8 = torch.float8_e4m3fn
+        assert args == (
+            fp8,
+            fp8,
+            fp8,
+            32,
+            KernelPreference.AUTO,
+            None,
+            None,
+            ScaleCalculationMode.RCEIL,
+            False,
+            None,
+            "jit_quant",
+        )
+        assert rows.shape == (64, weight.shape[1])
+        assert torch.count_nonzero(rows[34:]) == 0
+        calls.append(weight.shape)
+        return F.linear(rows, weight)
+
+    def project(t, mod):
+        # MXFP8 adds bias after the BF16 GEMM has already rounded its output.
+        out = F.linear(t, mod.weight)
+        return out if mod.bias is None else out + mod.bias
+
+    monkeypatch.setattr(ops, "_validate_torchao_device", lambda *args: None)
+    monkeypatch.setattr(ops, "_require_mxfp8_runtime", lambda target: None)
+    monkeypatch.setattr(mx_mm, "apply", jit)
+    block = _mlp("cpu")
+    x = torch.randn(17, 2, 32, dtype=torch.bfloat16).transpose(0, 1).requires_grad_()
+    kwargs = {"dtype": "mxfp8", "dual_axis": True}
+    _check_projections(
+        block,
+        x,
+        project,
+        lambda mod, t: linear.wrapper(mod, t, **kwargs),
+        lambda mod, t, **kw: gated.wrapper(mod, t, **kwargs, **kw),
+    )
+    assert calls == [(96, 32), (96, 32), (96, 32), (32, 96)]
+    empty = linear.wrapper(block.gate_proj, x[:, :0], **kwargs)
+    assert empty.shape == (2, 0, 96)
+    empty.sum().backward()
+    assert not block.gate_proj.weight.grad.any()
+    assert len(calls) == 4
+
+
+def _require_ascend_950():
     if not device.IS_NPU_AVAILABLE or not is_package_available("torchao_ascend"):
         pytest.skip("Requires torchao-ascend on an NPU.")
     if not device.get_device_name().startswith(("Ascend950", "Ascend910_95")):
         pytest.skip("Requires Ascend 950.")
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_native_dual_axis_rceil_in_all_three_gemms():
+    _require_ascend_950()
+    # FLOOR clips 1.875 to 1.75 and would produce 196 instead of 225.
+    x = torch.full((64, 64), 1.875, dtype=torch.bfloat16, device="npu", requires_grad=True)
+    weight = x.detach().clone().requires_grad_()
+    y = ops.torchao_mxfp8_linear(x, weight, dual_axis=True)
+    dx, dw = torch.autograd.grad(y, (x, weight), x.detach())
+    for result in (y, dx, dw):
+        torch.testing.assert_close(result, torch.full_like(result, 225), rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize(
+    "dtype,recipe,dual_axis",
+    [
+        ("fp8", "tensorwise", False),
+        ("fp8", "rowwise", False),
+        ("fp8", "rowwise_with_gw_hp", False),
+        ("mxfp8", None, False),
+        ("mxfp8", None, True),
+        ("hifp8", None, False),
+    ],
+)
+def test_native_ascend_projections(dtype, recipe, dual_axis):
+    _require_ascend_950()
     import torchao_ascend
 
     torchao_ascend.activate()
-    kwargs = {"dtype": dtype}
+    kwargs = {"dtype": dtype, "dual_axis": dual_axis}
     if dtype == "fp8":
         from torchao.float8.config import Float8LinearConfig
         from torchao.float8.float8_linear import Float8Linear

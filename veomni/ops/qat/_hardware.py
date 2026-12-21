@@ -40,45 +40,57 @@ _TORCHAO_FIELDS = (
 )
 
 
-def _torchao_pair(dtype: str, emulated: bool | None) -> tuple[str, bool]:
+_TorchaoConfig = tuple[str, bool, bool]  # dtype, emulated, dual_axis
+
+
+def _torchao_config(dtype: str, emulated: bool | None, dual_axis: bool) -> _TorchaoConfig:
     from ..torchao import default_emulated
 
-    return dtype, default_emulated(dtype) if emulated is None else bool(emulated)
+    return dtype, default_emulated(dtype) if emulated is None else bool(emulated), dual_axis
 
 
-def _torchao_configs_for_selection(value) -> list[tuple[str, bool]]:
-    """Collect ``(dtype, emulated)`` pairs reachable for ``torchao`` under one selection.
+def _torchao_configs_for_selection(value) -> list[_TorchaoConfig]:
+    """Collect precision options reachable for ``torchao`` under one selection.
 
     Each override's ``site`` is a regex; for a concrete site, only the matching
-    rules apply in order. Without concrete site names, track every reachable
-    ``(is_torchao, dtype, emulated)`` state across ordered subsets of overrides
+    rules apply in order. Without concrete site names, track reachable
+    implementations and precision settings across ordered subsets of overrides
     so chained overrides (e.g. one rule setting ``name='torchao'`` and a later
     rule setting ``kwargs={'dtype': 'fp8'}``) are accounted for.
     """
     base_name = getattr(value, "name", value)
     base_kwargs = dict(getattr(value, "kwargs", {}) or {})
-    states: set[tuple[str | None, str, bool | None]] = {
-        (base_name, base_kwargs.get("dtype", "nvfp4"), base_kwargs.get("emulated"))
+    states: set[tuple[str | None, str, bool | None, bool]] = {
+        (
+            base_name,
+            base_kwargs.get("dtype", "nvfp4"),
+            base_kwargs.get("emulated"),
+            base_kwargs.get("dual_axis", False),
+        )
     }
     for rule in getattr(value, "overrides", ()) or ():
         rule_kwargs = rule.kwargs or {}
         next_states = set(states)
-        for name, dtype, emulated in states:
+        for name, dtype, emulated, dual_axis in states:
             if rule.name is not None and name is not None and rule.name != name:
-                next_states.add((rule.name, rule_kwargs.get("dtype", "nvfp4"), rule_kwargs.get("emulated")))
-            else:
-                next_states.add(
-                    (
-                        rule.name if rule.name is not None else name,
-                        rule_kwargs.get("dtype", dtype),
-                        rule_kwargs.get("emulated", emulated),
-                    )
+                dtype, emulated, dual_axis = "nvfp4", None, False
+            next_states.add(
+                (
+                    rule.name if rule.name is not None else name,
+                    rule_kwargs.get("dtype", dtype),
+                    rule_kwargs.get("emulated", emulated),
+                    rule_kwargs.get("dual_axis", dual_axis),
                 )
+            )
         states = next_states
-    return [_torchao_pair(dtype, emulated) for name, dtype, emulated in states if name == _TORCHAO_ROW]
+    return [
+        _torchao_config(dtype, emulated, dual_axis)
+        for name, dtype, emulated, dual_axis in states
+        if name == _TORCHAO_ROW
+    ]
 
 
-def _bound_torchao_configs(model) -> tuple[bool, list[tuple[str, bool]]]:
+def _bound_torchao_configs(model) -> tuple[bool, list[_TorchaoConfig]]:
     """Inspect concrete ``VeomniOp`` handles bound on ``model`` for ``linear`` / ``gated_mlp``."""
     if not isinstance(model, nn.Module):
         return False, []
@@ -86,19 +98,25 @@ def _bound_torchao_configs(model) -> tuple[bool, list[tuple[str, bool]]]:
 
     tracked_ops = {op for op, _ in _TORCHAO_FIELDS}
     has_bound_ops = False
-    found: list[tuple[str, bool]] = []
+    found: list[_TorchaoConfig] = []
     for module in model.modules():
         for attr in vars(module).values():
             if isinstance(attr, VeomniOp):
                 has_bound_ops = True
                 if attr.op in tracked_ops and attr.impl == _TORCHAO_ROW:
-                    found.append(_torchao_pair(attr.kwargs.get("dtype", "nvfp4"), attr.kwargs.get("emulated")))
+                    found.append(
+                        _torchao_config(
+                            attr.kwargs.get("dtype", "nvfp4"),
+                            attr.kwargs.get("emulated"),
+                            attr.kwargs.get("dual_axis", False),
+                        )
+                    )
     return has_bound_ops, found
 
 
-def _iter_torchao_configs(config) -> list[tuple[str, bool]]:
-    """Collect ``(dtype, emulated)`` pairs reachable for ``torchao`` across ``config`` and sub-configs."""
-    found: list[tuple[str, bool]] = []
+def _iter_torchao_configs(config) -> list[_TorchaoConfig]:
+    """Collect precision options for ``torchao`` across ``config`` and sub-configs."""
+    found: list[_TorchaoConfig] = []
     if config is None:
         return found
 
@@ -114,8 +132,8 @@ def _iter_torchao_configs(config) -> list[tuple[str, bool]]:
     return found
 
 
-def _model_torchao_configs(model: nn.Module) -> list[tuple[str, bool]]:
-    """Collect ``torchao`` ``(dtype, emulated)`` pairs for ``model``.
+def _model_torchao_configs(model: nn.Module) -> list[_TorchaoConfig]:
+    """Collect ``torchao`` precision options for ``model``.
 
     On a concrete model that binds ``VeomniOp`` handles, inspect only those
     resolved handles so unmatched overrides or op families the model never
@@ -153,16 +171,17 @@ def reject_qat_without_native_bf16(model: nn.Module) -> None:
     from ..torchao import _validate_torchao_device
 
     device_type = get_device_type()
-    for dtype, emulated in set(configs):
-        _validate_torchao_device(device_type, dtype, emulated)
+    for dtype, emulated, dual_axis in set(configs):
+        _validate_torchao_device(device_type, dtype, emulated, dual_axis)
     if device_type == "npu":
         # The projection checks the actual tensor's NPU and activates the extension.
         return
 
     cc = get_gpu_compute_capability()
-    if ("mxfp8", False) in configs and (torch.version.hip is not None or cc < NVIDIA_SM100_PLUS.min_cc):
+    native = {dtype for dtype, emulated, _ in configs if not emulated}
+    if "mxfp8" in native and (torch.version.hip is not None or cc < NVIDIA_SM100_PLUS.min_cc):
         raise RuntimeError("Native MXFP8 (dtype='mxfp8', emulated=False) requires an NVIDIA CUDA SM100+ device.")
-    if ("fp8", False) in configs and (torch.version.hip is not None or cc < 89):
+    if "fp8" in native and (torch.version.hip is not None or cc < 89):
         raise RuntimeError(
             "torchao native float8 (dtype='fp8', emulated=False) requires an NVIDIA CUDA SM89 or newer "
             "device; this host cannot run native float8 GEMMs."
