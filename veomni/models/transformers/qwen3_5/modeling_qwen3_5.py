@@ -1182,10 +1182,16 @@ class Qwen3_5PreTrainedModel(PreTrainedModel):
         if isinstance(module, Qwen3_5GatedDeltaNet):
             init.ones_(module.dt_bias)
             # Lower bound kept away from 0 so log(A) never becomes -inf
-            init.copy_(
-                module.A_log,
-                torch.empty(module.num_v_heads, device=module.A_log.device).uniform_(0.01, 16).log_(),
+            _a_vals = (
+                torch.empty(module.num_v_heads, device=module.A_log.device, dtype=module.A_log.dtype)
+                .uniform_(0.01, 16)
+                .log_()
             )
+            if hasattr(module.A_log, "device_mesh"):
+                from torch.distributed.tensor import distribute_tensor
+
+                _a_vals = distribute_tensor(_a_vals, module.A_log.device_mesh, module.A_log.placements)
+            init.copy_(module.A_log, _a_vals)
         # We initialize with 0s to be 1 centered as the RMSNorm here does (1 + weight)
         elif isinstance(module, Qwen3_5RMSNorm):
             init.zeros_(module.weight)
