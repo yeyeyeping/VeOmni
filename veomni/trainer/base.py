@@ -375,9 +375,18 @@ class BaseTrainer(Stateful, ABC):
 
         # Gradient checkpointing debug
         set_checkpoint_debug_enabled(args.model.accelerator.gradient_checkpointing.debug)
+        if args.model.fsdp_turbo:
+            from fsdp_turbo.training.veomni import apply_veomni_turbo_patch
+
+            apply_veomni_turbo_patch(args.model)
         return device
 
     def destroy_distributed(self):
+        if self.args.model.fsdp_turbo:
+            from fsdp_turbo.training.veomni import remove_veomni_turbo_patch
+
+            remove_veomni_turbo_patch()
+
         adapter = sys.modules.get("hyper_parallel.integration.veomni")
         if adapter is not None and (
             self.args.model.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2"
@@ -554,6 +563,10 @@ class BaseTrainer(Stateful, ABC):
             self.wandb_callback,
             self.evaluate_callback,
         ]
+        if getattr(trainer.args.model, "fsdp_turbo", None):
+            from fsdp_turbo.training.veomni import build_veomni_callback
+
+            self._callbacks.insert(0, build_veomni_callback(trainer))
         self.state = TrainerState()
 
     def load(self) -> None:
