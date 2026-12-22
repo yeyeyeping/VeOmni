@@ -32,9 +32,12 @@ from ..utils import logging
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
+
     import torch.nn as nn
 
     from .config import VeOmniLoraConfig
+    from .model import VeOmniLoraModel
 
 
 logger = logging.get_logger(__name__)
@@ -99,6 +102,58 @@ def get_lora_state_dict(
         if keep:
             out[strip_adapter_name(name, adapter_name)] = param
     return out
+
+
+def _identity(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor
+
+
+def _merge_lora_weight(
+    layer: nn.Module, projection: str, weight: torch.Tensor, unshard: Callable[[torch.Tensor], torch.Tensor] = _identity
+) -> torch.Tensor:
+    from .layers import is_lora_linear
+    from .moe_layers import is_lora_moe_experts
+
+    if is_lora_linear(layer) and not layer.merged:
+        adapter = layer.active_adapter
+        a = unshard(layer.lora_A[adapter].weight)
+        b = unshard(layer.lora_B[adapter].weight)
+        return weight.add(b @ a, alpha=layer.scaling[adapter]).to(weight.dtype)
+
+    if is_lora_moe_experts(layer):
+        # Avoid mutating the frozen base or a view returned by chunk during autograd.
+        projections = ("gate_proj", "up_proj") if projection == "gate_up_proj" else (projection,)
+        deltas = []
+        for target in projections:
+            a = unshard(layer.get_lora_A_weight(target))
+            b = unshard(layer.get_lora_B_weight(target))
+            deltas.append(b @ a)
+        delta = torch.cat(deltas, dim=1) if len(deltas) > 1 else deltas[0]
+        return weight.add(delta, alpha=layer._lora_scale_value).to(weight.dtype)
+    return weight
+
+
+@torch.no_grad()
+def iter_merged_lora_weights(
+    model: VeOmniLoraModel,
+    items: Iterable[tuple[str, torch.Tensor]],
+    unshard: Callable[[torch.Tensor], torch.Tensor],
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Fold the active adapter into one export tensor at a time, before EP reconstruction."""
+    from .weight_loading import build_lora_key_overrides
+
+    # Invert the loader's mapping, including bare expert parameters without a .weight suffix.
+    base = model.get_base_model()
+    bare_names = {wrapped: bare for bare, wrapped in build_lora_key_overrides(model).items()}
+    for key, param in items:
+        if _is_lora_key(key) or key.endswith(".lora_scaling"):
+            continue
+        weight = unshard(param)
+        name = bare_names.get(key, key.removeprefix("base_model.model."))
+        if key in bare_names and key.endswith(".weight"):
+            path, _, projection = name.rpartition(".")
+            weight = _merge_lora_weight(base.get_submodule(path), projection, weight, unshard)
+        yield name, weight
 
 
 def _find_adapter_file(adapter_path: str) -> tuple[str, bool]:

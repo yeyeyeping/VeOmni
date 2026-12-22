@@ -131,6 +131,26 @@ class VeOmniLoraModel(nn.Module):
     def get_base_model(self) -> nn.Module:
         return self.base_model.model
 
+    def set_lora_forward_mode(self, mode: str) -> None:
+        """Select differentiable weight merging without permanently merging any adapter."""
+        from .layers import LoraLinear
+        from .moe_layers import LoraIndependentExperts, LoraSharedExperts
+
+        if mode not in ("separate", "merged"):
+            raise ValueError(f"Unsupported LoRA forward mode: {mode}")
+        if mode == "merged" and self.get_lora_config().lora_dropout:
+            raise ValueError("Merged LoRA forward requires zero adapter dropout.")
+        layers = list(self.get_base_model().modules())
+        for layer in layers:
+            if mode == "merged" and (
+                isinstance(layer, LoraSharedExperts)
+                or (isinstance(layer, LoraIndependentExperts) and layer._base_moe_op is None)
+            ):
+                raise ValueError("Merged expert forward requires independent adapters and a base MoE op.")
+        for layer in layers:
+            if isinstance(layer, (LoraLinear, LoraIndependentExperts)):
+                layer.forward_mode = mode
+
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         return self.base_model(*args, **kwargs)
 

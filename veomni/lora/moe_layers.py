@@ -836,6 +836,13 @@ class LoraIndependentExperts(nn.Module):
         # rationale on this ordering.
         _validate_fused_layout(base_layer)
         base_op = getattr(base_layer, "veomni_moe", None)
+        self.forward_mode = "separate"
+        self._base_moe_op = base_op
+        self._base_moe_kwargs = {
+            name: getattr(base_layer, name)
+            for name in ("swiglu_alpha", "swiglu_limit", "activation")
+            if hasattr(base_layer, name)
+        }
         if getattr(base_op, "variant", None) == "swiglu_oai":
             from veomni.ops import OpsSelection, VeomniOp
 
@@ -1024,6 +1031,16 @@ class LoraIndependentExperts(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         """Run routed experts with per-expert LoRA adapters through ``veomni_moe_lora``."""
+        if self.forward_mode == "merged":
+            from .state_dict import _merge_lora_weight
+
+            gate_up = _merge_lora_weight(self, "gate_up_proj", self.gate_up_proj.base_layer.weight)
+            down = _merge_lora_weight(self, "down_proj", self.down_proj.base_layer.weight)
+            unused = gate_up.new_empty(0)
+            return self._base_moe_op(
+                hidden_states, top_k_weights, top_k_index, unused, unused, down, gate_up,
+                num_experts=self.num_experts, **self._base_moe_kwargs,
+            )
         return self.veomni_moe_lora(
             hidden_states,
             top_k_weights,

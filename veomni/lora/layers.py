@@ -129,6 +129,7 @@ class LoraLinear(nn.Module, LoraLayer):
     ) -> None:
         super().__init__()
         self._init_lora_layer(base_layer)
+        self.forward_mode = "separate"
         self.active_adapter = adapter_name
         self.update_layer(
             adapter_name,
@@ -140,6 +141,11 @@ class LoraLinear(nn.Module, LoraLayer):
         )
 
     def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        if self.forward_mode == "merged" and not self.merged and self.active_adapter in self.lora_A:
+            from .state_dict import _merge_lora_weight
+
+            weight = _merge_lora_weight(self, "weight", self.base_layer.weight)
+            return nn.functional.linear(x, weight, self.base_layer.bias)
         result = self.base_layer(x, *args, **kwargs)
         if self.merged:
             return result

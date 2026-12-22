@@ -1345,12 +1345,15 @@ def build_parallelize_model(
     freeze_ple_embeddings: bool = False,
     frozen_ple_dtype: Optional[str] = None,
     *,
+    preserve_frozen_dtype: bool = False,
     low_precision_reduce_scatter_min_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
     **kwargs,
 ) -> "nn.Module":
     """Apply parallel strategies to the model.
 
     Args:
+        preserve_frozen_dtype: Keep frozen parameters in their original storage dtype
+            when promoting trainable parameters to FP32 for mixed precision.
         weights_path: ``None`` for random init, a single HF snapshot for the
             whole ``model``, or ``{child_name: snapshot_path}`` for a composed
             model (SeedOmni ``fsdp_scope='model'``). The single-model trainers
@@ -1426,8 +1429,14 @@ def build_parallelize_model(
             count = _freeze_ple_embeddings(model)
             logger.info_rank0("Frozen PLE: %d tables", count)
 
-    if mixed_precision.enable:  # upcast to float32 before feed it to optimizer
-        model = model.float()
+    if mixed_precision.enable:
+        if preserve_frozen_dtype:
+            # LoRA only needs FP32 master weights for the optimizer's parameters.
+            for param in model.parameters():
+                if param.requires_grad and param.is_floating_point():
+                    param.data = param.data.float()
+        else:
+            model = model.float()
 
     checkpoint_early_stop = kwargs.pop("early_stop", True)
     use_reentrant = False
