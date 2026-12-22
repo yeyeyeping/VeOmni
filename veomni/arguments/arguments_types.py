@@ -2406,7 +2406,10 @@ class ModelArguments(BaseModelArguments):
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
     fsdp_turbo: Dict[str, Any] = field(
         default_factory=dict,
-        metadata={"help": "Optional FSDPTurbo settings, validated by the installed Turbo integration."},
+        metadata={
+            "help": "Optional FSDPTurbo settings. memory.recompute_plan replaces native gradient checkpointing "
+            "and selective recomputation for the training model."
+        },
     )
 
     def __post_init__(self):

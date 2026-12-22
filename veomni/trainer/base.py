@@ -373,20 +373,23 @@ class BaseTrainer(Stateful, ABC):
         if args.train.global_rank == 0:
             save_args(args, args.train.checkpoint.output_dir)
 
-        # Gradient checkpointing debug
-        set_checkpoint_debug_enabled(args.model.accelerator.gradient_checkpointing.debug)
+        # Activate optional FSDPTurbo model lifecycle hooks when `model.fsdp_turbo` is configured.
         if args.model.fsdp_turbo:
-            from fsdp_turbo.integration.veomni import apply_veomni_turbo_patch
-
+            try:
+                from fsdp_turbo.integration.veomni import apply_veomni_turbo_patch
+            except ModuleNotFoundError as exc:
+                if exc.name != "fsdp_turbo":
+                    raise
+                raise ImportError(
+                    "FSDPTurbo is required when `model.fsdp_turbo` is configured. "
+                    "Install `fsdp_turbo` or remove `model.fsdp_turbo` from the config."
+                ) from exc
             apply_veomni_turbo_patch(args.model)
+
+        set_checkpoint_debug_enabled(args.model.accelerator.gradient_checkpointing.debug)
         return device
 
     def destroy_distributed(self):
-        if self.args.model.fsdp_turbo:
-            from fsdp_turbo.integration.veomni import remove_veomni_turbo_patch
-
-            remove_veomni_turbo_patch()
-
         adapter = sys.modules.get("hyper_parallel.integration.veomni")
         if adapter is not None and (
             self.args.model.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2"
@@ -399,6 +402,15 @@ class BaseTrainer(Stateful, ABC):
                 DistributedCheckpointer.wait_for_pending_save()
             finally:
                 adapter.remove_hyper_parallel_patch()
+
+        turbo_integration = sys.modules.get("fsdp_turbo.integration.veomni")
+        if turbo_integration is not None and bool(self.args.model.fsdp_turbo):
+            from ..checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+            try:
+                DistributedCheckpointer.wait_for_pending_save()
+            finally:
+                turbo_integration.remove_veomni_turbo_patch()
 
         if not dist.is_available() or not dist.is_initialized():
             return
